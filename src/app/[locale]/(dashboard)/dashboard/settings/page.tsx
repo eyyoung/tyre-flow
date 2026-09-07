@@ -19,6 +19,7 @@ import {
   Statistic,
   Progress,
   Checkbox,
+  Switch,
 } from 'antd';
 import {
   SettingOutlined,
@@ -49,6 +50,9 @@ interface CollectionPoint {
   name: string;
 }
 
+// 以 true/false 存储的布尔配置，表单里用开关而不是数字输入
+const BOOLEAN_CONFIG_KEYS = new Set(['route_plan_scheduler_enabled']);
+
 export default function SettingsPage() {
   const t = useTranslations();
   const { message, modal } = App.useApp();
@@ -72,9 +76,11 @@ export default function SettingsPage() {
       const result = await response.json();
 
       if (response.ok) {
-        const formValues: Record<string, number> = {};
+        const formValues: Record<string, number | boolean> = {};
         for (const [key, config] of Object.entries(result.data as ConfigData)) {
-          formValues[key] = parseFloat(config.value);
+          formValues[key] = BOOLEAN_CONFIG_KEYS.has(key)
+            ? config.value === 'true'
+            : parseFloat(config.value);
         }
         form.setFieldsValue(formValues);
       } else {
@@ -458,6 +464,31 @@ export default function SettingsPage() {
                 </Form.Item>
               </Col>
             </Row>
+          </Card>
+
+          {/* 路径规划 */}
+          <Card
+            title={
+              <Space>
+                <span>🗺️</span>
+                <span>{t('settings.routePlan')}</span>
+              </Space>
+            }
+            variant="borderless"
+            style={{ marginBottom: 24 }}
+          >
+            <Form.Item
+              name="route_plan_scheduler_enabled"
+              label={t('settings.routePlanSchedulerEnabled')}
+              valuePropName="checked"
+              extra={
+                <Text type="secondary">
+                  {t('settings.routePlanSchedulerEnabledDesc')}
+                </Text>
+              }
+            >
+              <Switch />
+            </Form.Item>
           </Card>
 
           <Divider />

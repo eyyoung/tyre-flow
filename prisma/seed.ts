@@ -35,6 +35,7 @@ async function main() {
     { key: 'collection_interval_min', value: '7', description: '门店收集最小间隔天数', category: 'ledger' },
     { key: 'collection_interval_max', value: '15', description: '门店收集最大间隔天数', category: 'ledger' },
     { key: 'cold_store_ratio', value: '0.1', description: '冷门门店比例（0-1）', category: 'ledger' },
+    { key: 'route_plan_scheduler_enabled', value: 'true', description: '自动路径规划调度器开关（true/false）', category: 'route_plan' },
   ];
 
   for (const config of defaultConfigs) {

@@ -125,6 +125,8 @@ model Store {
   contactName            String?
   contactPhone           String?
   estimatedTravelMinutes Int         @default(0) // 到收集点的预估行程时间（分钟）
+  routePlanFailCount     Int         @default(0) // 路径规划失败次数（仅"无可行路线"类失败计数），达到上限后调度器不再自动重试
+  routePlanLastError     String?     // 最近一次路径规划失败原因
   status                 StoreStatus @default(ACTIVE)
   disabledAt             DateTime?
   disabledReason         String?

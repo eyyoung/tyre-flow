@@ -10,6 +10,7 @@ import {
   Select,
   Alert,
   Tag,
+  Tooltip,
   App,
   Progress,
   Popconfirm,
@@ -29,6 +30,7 @@ import {
   CarOutlined,
 } from '@ant-design/icons';
 import { useTranslations } from 'next-intl';
+import { isRoutePlanExhausted } from '@/lib/route-plan-constants';
 import type { ColumnsType } from 'antd/es/table';
 
 const { Title, Text } = Typography;
@@ -50,6 +52,8 @@ interface Store {
   longitude: number | null;
   latitude: number | null;
   estimatedTravelMinutes: number;
+  routePlanFailCount?: number;
+  routePlanLastError?: string | null;
   status: 'ACTIVE' | 'DISABLED';
   disabledReason: string | null;
   geocodeStatus?: 'pending' | 'success' | 'failed';
@@ -162,12 +166,13 @@ export default function StoreCleanupPage() {
             geocodeStatus: store.longitude && store.latitude ? 'success' : 'pending',
           }));
           
-          // 检查是否还有待规划的门店
-          const stillPending = storesWithStatus.some((s: Store) => 
-            s.geocodeStatus === 'success' && 
-            s.longitude && 
-            s.latitude && 
-            s.estimatedTravelMinutes === 0
+          // 检查是否还有待规划的门店（失败次数到上限的门店调度器不会再处理，不算待规划）
+          const stillPending = storesWithStatus.some((s: Store) =>
+            s.geocodeStatus === 'success' &&
+            s.longitude &&
+            s.latitude &&
+            s.estimatedTravelMinutes === 0 &&
+            !isRoutePlanExhausted(s)
           );
           
           setStores(storesWithStatus);
@@ -241,6 +246,10 @@ export default function StoreCleanupPage() {
                 longitude: r.longitude || null,
                 latitude: r.latitude || null,
                 geocodeError: r.error,
+                // 与服务端一致：坐标更新后旧行程和失败计数作废，等待调度器重新规划
+                ...(r.success
+                  ? { estimatedTravelMinutes: 0, routePlanFailCount: 0, routePlanLastError: null }
+                  : {}),
               };
             }
           });
@@ -323,12 +332,17 @@ export default function StoreCleanupPage() {
     failed: stores.filter(s => s.geocodeStatus === 'failed').length,
     pending: stores.filter(s => s.geocodeStatus === 'pending').length,
     disabled: stores.filter(s => s.status === 'DISABLED').length,
-    // 待路径规划：已有坐标但行程为0的门店
-    routePending: stores.filter(s => 
-      s.geocodeStatus === 'success' && 
-      s.longitude && 
-      s.latitude && 
-      s.estimatedTravelMinutes === 0
+    // 待路径规划：已有坐标但行程为0、且失败次数未到上限的门店
+    routePending: stores.filter(s =>
+      s.geocodeStatus === 'success' &&
+      s.longitude &&
+      s.latitude &&
+      s.estimatedTravelMinutes === 0 &&
+      !isRoutePlanExhausted(s)
+    ).length,
+    // 路径规划失败次数到上限、需要重新地理编码或人工处理的门店
+    routeExhausted: stores.filter(s =>
+      s.estimatedTravelMinutes === 0 && isRoutePlanExhausted(s)
     ).length,
   };
 
@@ -420,6 +434,16 @@ export default function StoreCleanupPage() {
         }
         if (record.routeStatus === 'failed') {
           return <Text type="danger">{record.routeError || '-'}</Text>;
+        }
+        if (isRoutePlanExhausted(record)) {
+          // 自动规划连续失败到上限，调度器不再重试；重新地理编码会清零计数
+          return (
+            <Tooltip title={record.routePlanLastError || ''}>
+              <Tag color="error">
+                {t('storeCleanup.routeExhausted')} ×{record.routePlanFailCount}
+              </Tag>
+            </Tooltip>
+          );
         }
         if (record.geocodeStatus === 'success') {
           return <Tag color="default">{t('storeCleanup.routePending')}</Tag>;
@@ -590,6 +614,11 @@ export default function StoreCleanupPage() {
                     valueStyle={{ color: '#1890ff' }}
                     prefix={stats.routePending > 0 ? <SyncOutlined spin /> : <CarOutlined />}
                   />
+                  {stats.routeExhausted > 0 && (
+                    <Text type="danger" style={{ fontSize: 12 }}>
+                      {t('storeCleanup.routeExhaustedCount', { count: stats.routeExhausted })}
+                    </Text>
+                  )}
                 </Card>
               </Col>
               <Col span={4}>

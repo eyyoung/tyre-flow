@@ -74,7 +74,15 @@ const defaultConfigs: Record<string, { value: string; description: string; categ
     description: '折损比例最大值',
     category: 'ledger',
   },
+  route_plan_scheduler_enabled: {
+    value: 'true',
+    description: '自动路径规划调度器开关（true/false），做门店迁移或修正收集点坐标前先关闭',
+    category: 'route_plan',
+  },
 };
+
+// 只接受 true/false 的布尔配置
+const booleanConfigKeys = new Set(['route_plan_scheduler_enabled']);
 
 // 获取配置列表（管理员专用）
 export async function GET(request: NextRequest) {
@@ -116,10 +124,16 @@ export async function PUT(request: NextRequest) {
       const configs = body.configs as Record<string, string>;
 
       // 验证配置键是否合法
-      for (const key of Object.keys(configs)) {
+      for (const [key, value] of Object.entries(configs)) {
         if (!defaultConfigs[key]) {
           return NextResponse.json(
             { message: `Invalid config key: ${key}` },
+            { status: 400 }
+          );
+        }
+        if (booleanConfigKeys.has(key) && value !== 'true' && value !== 'false') {
+          return NextResponse.json(
+            { message: `Config ${key} must be true or false` },
             { status: 400 }
           );
         }

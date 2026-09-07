@@ -17,11 +17,20 @@ export interface GeocodeResult {
   error?: string;
 }
 
+/**
+ * 路径规划失败类型
+ * - NO_ROUTE：服务端明确返回无可行路线（坐标本身可能有问题，重试也不会成功）
+ * - API_ERROR：接口返回错误（QPS 超限、配额用尽、key 无效等，属临时/环境问题）
+ * - NETWORK：请求异常（网络、超时、响应格式）
+ */
+export type RoutePlanErrorType = "NO_ROUTE" | "API_ERROR" | "NETWORK";
+
 export interface RoutePlanResult {
   success: boolean;
   duration?: number; // 分钟
   distance?: number; // 米
   error?: string;
+  errorType?: RoutePlanErrorType;
 }
 
 export interface LocationServiceProvider {
@@ -201,7 +210,11 @@ class TencentLBSProvider implements LocationServiceProvider {
       const data: TencentDirectionResponse = await response.json();
 
       if (data.status !== 0) {
-        return { success: false, error: `腾讯API错误: ${data.message}` };
+        return {
+          success: false,
+          error: `腾讯API错误: ${data.message}`,
+          errorType: "API_ERROR",
+        };
       }
 
       if (
@@ -209,7 +222,7 @@ class TencentLBSProvider implements LocationServiceProvider {
         !data.result.routes ||
         data.result.routes.length === 0
       ) {
-        return { success: false, error: "未找到可行路线" };
+        return { success: false, error: "未找到可行路线", errorType: "NO_ROUTE" };
       }
 
       const route = data.result.routes[0];
@@ -227,6 +240,7 @@ class TencentLBSProvider implements LocationServiceProvider {
         error: `请求失败: ${
           error instanceof Error ? error.message : "Unknown error"
         }`,
+        errorType: "NETWORK",
       };
     }
   }
@@ -331,11 +345,15 @@ class AmapProvider implements LocationServiceProvider {
       const data: AmapDirectionResponse = await response.json();
 
       if (data.status !== "1") {
-        return { success: false, error: `高德API错误: ${data.info}` };
+        return {
+          success: false,
+          error: `高德API错误: ${data.info}`,
+          errorType: "API_ERROR",
+        };
       }
 
       if (!data.route || !data.route.paths || data.route.paths.length === 0) {
-        return { success: false, error: "未找到可行路线" };
+        return { success: false, error: "未找到可行路线", errorType: "NO_ROUTE" };
       }
 
       const path = data.route.paths[0];
@@ -343,7 +361,7 @@ class AmapProvider implements LocationServiceProvider {
       const distanceMeters = parseInt(path.distance);
 
       if (isNaN(durationSeconds)) {
-        return { success: false, error: "时间格式无效" };
+        return { success: false, error: "时间格式无效", errorType: "API_ERROR" };
       }
 
       // 转换为分钟，向上取整
@@ -360,6 +378,7 @@ class AmapProvider implements LocationServiceProvider {
         error: `请求失败: ${
           error instanceof Error ? error.message : "Unknown error"
         }`,
+        errorType: "NETWORK",
       };
     }
   }

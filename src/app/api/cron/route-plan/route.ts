@@ -1,37 +1,28 @@
 import { NextResponse } from 'next/server';
-import prisma from '@/lib/db';
-import { isRoutePlanTaskRunning } from '@/lib/route-plan-scheduler';
+import { getRoutePlanSchedulerStatus } from '@/lib/route-plan-scheduler';
 
 /**
- * 路径规划状态查询 API
+ * 路径规划调度器状态查询 API
  * GET /api/cron/route-plan
- * 
- * 返回当前路径规划任务的状态和待处理门店数量
+ *
+ * 返回开关状态、任务运行状态、待处理门店数量，以及因失败次数达到上限被搁置的门店数量
  */
 export async function GET() {
   try {
-    // 获取待处理门店数量（排除坐标为 0,0 的门店）
-    const pendingCount = await prisma.store.count({
-      where: {
-        isVirtual: false,
-        status: 'ACTIVE',
-        longitude: { not: null, notIn: [0] },
-        latitude: { not: null, notIn: [0] },
-        estimatedTravelMinutes: 0,
-      },
-    });
+    const status = await getRoutePlanSchedulerStatus();
 
-    // 获取任务运行状态
-    const isRunning = isRoutePlanTaskRunning();
+    const message = !status.enabled
+      ? `Scheduler is disabled (${!status.enabledByEnv ? 'env' : 'system config'}), ${status.pendingCount} stores pending`
+      : status.running
+        ? `Task is running, ${status.pendingCount} stores pending`
+        : status.pendingCount > 0
+          ? `${status.pendingCount} stores pending, task will start soon`
+          : 'No stores need route planning';
 
     return NextResponse.json({
-      isRunning,
-      pendingCount,
-      message: isRunning 
-        ? `Task is running, ${pendingCount} stores pending`
-        : pendingCount > 0 
-          ? `${pendingCount} stores pending, task will start soon`
-          : 'No stores need route planning',
+      ...status,
+      isRunning: status.running,
+      message,
     });
   } catch (error) {
     console.error('Route plan status error:', error);

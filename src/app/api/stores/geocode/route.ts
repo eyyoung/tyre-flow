@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withMiddlewares, adminMiddlewares } from '@/lib/middleware';
 import { getLocationService, getApiKeyErrorMessage, getQPSDelay } from '@/lib/location-service';
+import { isWithinChina, formatCoords } from '@/lib/geo-bounds';
 
 interface GeocodeRequest {
   id: string;
@@ -43,21 +44,30 @@ export async function POST(request: NextRequest) {
       // 逐个处理（API有QPS限制）
       for (const store of stores) {
         const result = await locationService.geocode(store.address);
-        
-        results.push({
-          storeId: store.id,
-          ...result,
-        });
 
-        // 如果成功，更新数据库
         if (result.success && result.longitude && result.latitude) {
-          await ctx.prisma.store.update({
-            where: { id: store.id },
-            data: {
-              longitude: result.longitude,
-              latitude: result.latitude,
-            },
-          });
+          if (!isWithinChina(result.longitude, result.latitude)) {
+            results.push({
+              storeId: store.id,
+              success: false,
+              error: `地理编码结果 ${formatCoords(result.longitude, result.latitude)} 不在中国范围内，未写入`,
+            });
+          } else {
+            // 坐标变化后旧的预估行程和失败记录都作废，交给调度器重新规划
+            await ctx.prisma.store.update({
+              where: { id: store.id },
+              data: {
+                longitude: result.longitude,
+                latitude: result.latitude,
+                estimatedTravelMinutes: 0,
+                routePlanFailCount: 0,
+                routePlanLastError: null,
+              },
+            });
+            results.push({ storeId: store.id, ...result });
+          }
+        } else {
+          results.push({ storeId: store.id, ...result });
         }
 
         // 添加延迟避免超过QPS限制
