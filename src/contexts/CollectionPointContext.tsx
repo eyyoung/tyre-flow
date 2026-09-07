@@ -20,6 +20,8 @@ interface CollectionPoint {
   code: string;
   name: string;
   nameTranslations?: TranslationCache | null;
+  city?: string | null;
+  status?: "ACTIVE" | "DISABLED";
 }
 
 interface CollectionPointContextType {

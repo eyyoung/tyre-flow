@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   Card,
   Table,
@@ -17,17 +17,24 @@ import {
   Statistic,
   Row,
   Col,
+  Select,
+  Checkbox,
 } from "antd";
 import {
   FileExcelOutlined,
   CheckCircleOutlined,
   ImportOutlined,
   ArrowLeftOutlined,
+  EnvironmentOutlined,
 } from "@ant-design/icons";
 import { useTranslations } from "next-intl";
 import type { ColumnsType } from "antd/es/table";
 import type { UploadFile, RcFile } from "antd/es/upload/interface";
 import { useCollectionPoint } from "@/contexts/CollectionPointContext";
+import {
+  checkCityConsistency,
+  rowMentionsCity,
+} from "@/lib/store-city-check";
 
 const { Title, Text } = Typography;
 const { Dragger } = Upload;
@@ -60,13 +67,84 @@ interface ImportResult {
 
 export default function StoreImportPage() {
   const t = useTranslations();
-  const { message } = App.useApp();
-  const { currentCollectionPoint } = useCollectionPoint();
+  const { message, modal } = App.useApp();
+  const { collectionPoints, currentCollectionPoint, getTranslatedName } =
+    useCollectionPoint();
   const [currentStep, setCurrentStep] = useState(0);
   const [fileList, setFileList] = useState<UploadFile[]>([]);
   const [previewData, setPreviewData] = useState<PreviewStore[]>([]);
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<ImportResult | null>(null);
+  // 目标收集点：在本页显式选择；用户没选之前默认取顶栏当前收集点
+  const [selectedCpId, setSelectedCpId] = useState<string | null>(null);
+  const targetCpId = selectedCpId ?? currentCollectionPoint?.id ?? null;
+  // 城市一致性校验未通过时，用户必须勾选确认才能导入
+  const [cityConfirmed, setCityConfirmed] = useState(false);
+
+  const targetCollectionPoint = useMemo(
+    () => collectionPoints.find((cp) => cp.id === targetCpId) ?? null,
+    [collectionPoints, targetCpId]
+  );
+
+  const validStores = useMemo(
+    () => previewData.filter((s) => s.isValid),
+    [previewData]
+  );
+
+  // 城市一致性：待导入记录的城市/地址是否提到目标收集点所在城市
+  const cityCheck = useMemo(
+    () => checkCityConsistency(validStores, targetCollectionPoint?.city),
+    [validStores, targetCollectionPoint]
+  );
+
+  const cityMismatchSamples = useMemo(() => {
+    if (!cityCheck.checked || cityCheck.mismatch === 0) return "";
+    return validStores
+      .filter((s) => !rowMentionsCity(s, cityCheck.cityCore))
+      .slice(0, 3)
+      .map((s) => s.name)
+      .join("、");
+  }, [validStores, cityCheck]);
+
+  const collectionPointOptions = useMemo(
+    () =>
+      collectionPoints
+        .filter((cp) => cp.status !== "DISABLED" || cp.id === targetCpId)
+        .map((cp) => ({
+          value: cp.id,
+          label: `${cp.code} · ${getTranslatedName(cp)}${
+            cp.city ? `（${cp.city}）` : ""
+          }`,
+        })),
+    [collectionPoints, targetCpId, getTranslatedName]
+  );
+
+  const handleTargetChange = (id: string) => {
+    setSelectedCpId(id);
+    setCityConfirmed(false);
+  };
+
+  const targetSelector = (
+    <div style={{ marginBottom: 16 }}>
+      <Text strong style={{ display: "block", marginBottom: 8 }}>
+        <EnvironmentOutlined style={{ marginRight: 6 }} />
+        {t("storeImport.selectCollectionPoint")}
+      </Text>
+      <Select
+        style={{ width: "100%", maxWidth: 480 }}
+        size="large"
+        showSearch
+        optionFilterProp="label"
+        placeholder={t("storeImport.selectCollectionPointPlaceholder")}
+        value={targetCpId ?? undefined}
+        options={collectionPointOptions}
+        onChange={handleTargetChange}
+      />
+      <Text type="secondary" style={{ display: "block", marginTop: 6 }}>
+        {t("storeImport.targetHint")}
+      </Text>
+    </div>
+  );
 
   // 清理企业名称：移除括号内的内容（支持中英文括号）
   const cleanCompanyName = (name: string): string => {
@@ -311,22 +389,57 @@ export default function StoreImportPage() {
     return false; // 阻止自动上传
   };
 
-  // 执行导入
-  const handleImport = async () => {
-    if (!currentCollectionPoint) {
+  // 点击导入：先弹确认框，明确目标收集点和数量，再真正提交
+  const handleImport = () => {
+    if (!targetCollectionPoint) {
       message.error(t("ledgers.selectCollectionPointRequired"));
       return;
     }
+    if (cityCheck.blocked && !cityConfirmed) {
+      message.warning(t("storeImport.cityMismatchConfirm"));
+      return;
+    }
 
+    const targetName = `${targetCollectionPoint.code} ${getTranslatedName(
+      targetCollectionPoint
+    )}`;
+    modal.confirm({
+      title: t("storeImport.confirmTitle"),
+      content: (
+        <div>
+          <p style={{ fontSize: 15 }}>
+            {t("storeImport.confirmContent", {
+              name: targetName,
+              count: validStores.length,
+            })}
+          </p>
+          {cityCheck.checked && cityCheck.mismatch > 0 && (
+            <Text type="warning">
+              {t("storeImport.confirmCityWarning", {
+                count: cityCheck.mismatch,
+                city: targetCollectionPoint.city || "",
+              })}
+            </Text>
+          )}
+        </div>
+      ),
+      okText: t("storeImport.confirmOk"),
+      cancelText: t("common.cancel"),
+      okButtonProps: { danger: cityCheck.blocked },
+      onOk: () => doImport(targetCollectionPoint.id),
+    });
+  };
+
+  // 执行导入
+  const doImport = async (collectionPointId: string) => {
     setImporting(true);
     try {
-      const validStores = previewData.filter((s) => s.isValid);
-
       const response = await fetch("/api/stores/import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          collectionPointId: currentCollectionPoint.id,
+          collectionPointId,
+          forceCityMismatch: cityCheck.blocked && cityConfirmed,
           stores: validStores.map((s) => ({
             name: s.name,
             businessStatus: s.businessStatus,
@@ -352,6 +465,15 @@ export default function StoreImportPage() {
         message.success(
           t("storeImport.importSuccess", { count: result.success })
         );
+      } else if (result.code === "CITY_MISMATCH") {
+        message.error(
+          t("storeImport.cityMismatchRejected", {
+            count: result.mismatchCount,
+            total: result.total,
+            city: result.collectionPointCity,
+          }),
+          8
+        );
       } else {
         message.error(result.message || t("common.error"));
       }
@@ -362,12 +484,13 @@ export default function StoreImportPage() {
     }
   };
 
-  // 重置
+  // 重置（保留目标收集点的选择）
   const handleReset = () => {
     setCurrentStep(0);
     setFileList([]);
     setPreviewData([]);
     setImportResult(null);
+    setCityConfirmed(false);
   };
 
   // 预览表格列
@@ -442,7 +565,15 @@ export default function StoreImportPage() {
       title: t("stores.city"),
       dataIndex: "city",
       key: "city",
-      width: 80,
+      width: 100,
+      render: (v, record) => {
+        const mismatch =
+          cityCheck.checked && !rowMentionsCity(record, cityCheck.cityCore);
+        if (mismatch) {
+          return <Tag color="warning">{v || "?"}</Tag>;
+        }
+        return v || "-";
+      },
     },
     {
       title: t("stores.district"),
@@ -520,6 +651,8 @@ export default function StoreImportPage() {
         {/* 步骤1：上传文件 */}
         {currentStep === 0 && (
           <div>
+            {targetSelector}
+
             <Alert
               message={t("storeImport.uploadTip")}
               description={t("storeImport.uploadTipDesc")}
@@ -537,7 +670,7 @@ export default function StoreImportPage() {
                 setPreviewData([]);
               }}
               maxCount={1}
-              disabled={!currentCollectionPoint}
+              disabled={!targetCollectionPoint}
             >
               <p className="ant-upload-drag-icon">
                 <FileExcelOutlined style={{ fontSize: 48, color: "#52c41a" }} />
@@ -562,9 +695,23 @@ export default function StoreImportPage() {
               style={{ marginBottom: 24 }}
             />
 
+            {targetSelector}
+
             <Descriptions bordered size="small" style={{ marginBottom: 16 }}>
               <Descriptions.Item label={t("stores.collectionPoint")}>
-                {currentCollectionPoint?.name || "-"}
+                {targetCollectionPoint ? (
+                  <Text strong>
+                    {targetCollectionPoint.code}{" "}
+                    {getTranslatedName(targetCollectionPoint)}
+                  </Text>
+                ) : (
+                  "-"
+                )}
+              </Descriptions.Item>
+              <Descriptions.Item label={t("storeImport.collectionPointCity")}>
+                {targetCollectionPoint?.city || (
+                  <Text type="secondary">{t("storeImport.cityNotSet")}</Text>
+                )}
               </Descriptions.Item>
               <Descriptions.Item label={t("storeImport.totalRecords")}>
                 {previewData.length}
@@ -573,6 +720,55 @@ export default function StoreImportPage() {
                 <Text type="success">{validCount}</Text>
               </Descriptions.Item>
             </Descriptions>
+
+            {targetCollectionPoint && !cityCheck.checked && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 16 }}
+                message={t("storeImport.cityCheckSkipped")}
+              />
+            )}
+
+            {cityCheck.checked && cityCheck.mismatch > 0 && (
+              <Alert
+                type={cityCheck.blocked ? "error" : "warning"}
+                showIcon
+                style={{ marginBottom: 16 }}
+                message={
+                  cityCheck.blocked
+                    ? t("storeImport.cityMismatchMost", {
+                        count: cityCheck.mismatch,
+                        total: cityCheck.total,
+                        city: targetCollectionPoint?.city || "",
+                      })
+                    : t("storeImport.cityMismatchSome", {
+                        count: cityCheck.mismatch,
+                        city: targetCollectionPoint?.city || "",
+                      })
+                }
+                description={
+                  <div>
+                    {cityMismatchSamples && (
+                      <div>
+                        {t("storeImport.cityMismatchSample", {
+                          names: cityMismatchSamples,
+                        })}
+                      </div>
+                    )}
+                    {cityCheck.blocked && (
+                      <Checkbox
+                        style={{ marginTop: 8 }}
+                        checked={cityConfirmed}
+                        onChange={(e) => setCityConfirmed(e.target.checked)}
+                      >
+                        {t("storeImport.cityMismatchConfirm")}
+                      </Checkbox>
+                    )}
+                  </div>
+                }
+              />
+            )}
 
             <Table
               columns={columns}
@@ -592,10 +788,15 @@ export default function StoreImportPage() {
               </Button>
               <Button
                 type="primary"
+                danger={cityCheck.blocked}
                 icon={<ImportOutlined />}
                 onClick={handleImport}
                 loading={importing}
-                disabled={validCount === 0}
+                disabled={
+                  validCount === 0 ||
+                  !targetCollectionPoint ||
+                  (cityCheck.blocked && !cityConfirmed)
+                }
               >
                 {t("storeImport.importButton", { count: validCount })}
               </Button>

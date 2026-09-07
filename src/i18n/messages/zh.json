@@ -488,7 +488,20 @@
     "moreErrors": "还有 {count} 条错误...",
     "businessStatus": "经营状态",
     "category": "来源分类",
-    "filteredSummary": "已过滤：{lengthCount} 条名称过短，{keywordCount} 条与轮胎业务无关"
+    "filteredSummary": "已过滤：{lengthCount} 条名称过短，{keywordCount} 条与轮胎业务无关",
+    "targetHint": "导入的门店会挂在这里选择的收集点下（默认为顶栏当前收集点），请在导入前核对",
+    "collectionPointCity": "收集点城市",
+    "cityNotSet": "未设置",
+    "cityCheckSkipped": "该收集点未设置城市，无法进行城市一致性校验，请人工核对目标收集点",
+    "cityMismatchSome": "{count} 条记录的城市或地址未提到收集点所在城市「{city}」，请确认目标收集点是否正确",
+    "cityMismatchMost": "{count} / {total} 条记录的城市或地址未提到收集点所在城市「{city}」，很可能选错了收集点",
+    "cityMismatchSample": "例如：{names}",
+    "cityMismatchConfirm": "我已核对，确认要向该收集点导入这些数据",
+    "cityMismatchRejected": "服务端校验未通过：{count} / {total} 条记录与收集点城市「{city}」不一致，导入已拒绝",
+    "confirmTitle": "确认导入",
+    "confirmContent": "将向收集点【{name}】导入 {count} 家门店。",
+    "confirmCityWarning": "其中 {count} 条与收集点城市「{city}」不一致。",
+    "confirmOk": "确认导入"
   },
   "vehicleImport": {
     "title": "车辆数据导入",

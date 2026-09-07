@@ -60,6 +60,7 @@ export async function GET(request: NextRequest) {
             code: true,
             name: true,
             nameTranslations: true,
+            city: true,
             status: true,
           },
           orderBy: { code: 'asc' },

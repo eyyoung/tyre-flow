@@ -488,7 +488,20 @@
     "moreErrors": "{count} more errors...",
     "businessStatus": "Business Status",
     "category": "Category",
-    "filteredSummary": "Filtered: {lengthCount} short names, {keywordCount} unrelated to tire business"
+    "filteredSummary": "Filtered: {lengthCount} short names, {keywordCount} unrelated to tire business",
+    "targetHint": "Imported stores will be attached to the collection point selected here (defaults to the one in the top bar). Please double-check before importing.",
+    "collectionPointCity": "Collection Point City",
+    "cityNotSet": "Not set",
+    "cityCheckSkipped": "This collection point has no city configured, so the city consistency check cannot run. Please verify the target manually.",
+    "cityMismatchSome": "{count} records do not mention the collection point city \"{city}\" in their city or address. Please confirm the target collection point.",
+    "cityMismatchMost": "{count} / {total} records do not mention the collection point city \"{city}\" in their city or address. The wrong collection point is probably selected.",
+    "cityMismatchSample": "e.g. {names}",
+    "cityMismatchConfirm": "I have verified and confirm importing these records into this collection point",
+    "cityMismatchRejected": "Server check failed: {count} / {total} records do not match the collection point city \"{city}\". Import rejected.",
+    "confirmTitle": "Confirm Import",
+    "confirmContent": "Import {count} stores into collection point [{name}].",
+    "confirmCityWarning": "{count} of them do not match the collection point city \"{city}\".",
+    "confirmOk": "Import"
   },
   "vehicleImport": {
     "title": "Vehicle Data Import",

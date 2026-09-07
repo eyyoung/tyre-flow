@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { withMiddlewares, adminMiddlewares } from "@/lib/middleware";
+import { checkCityConsistency } from "@/lib/store-city-check";
 
 // 旧格式（原有格式，现在也支持经纬度和预估行程）
 interface ImportStoreOld {
@@ -206,9 +207,15 @@ export async function POST(request: NextRequest) {
   return withMiddlewares(request, adminMiddlewares, async (ctx) => {
     try {
       const body = await request.json();
-      const { collectionPointId, stores: rawStores } = body as {
+      const {
+        collectionPointId,
+        stores: rawStores,
+        forceCityMismatch = false,
+      } = body as {
         collectionPointId: string;
         stores: (ImportStoreOld | ImportStoreNew)[];
+        // 前端已让用户确认跨城市导入时为 true，跳过城市一致性拦截
+        forceCityMismatch?: boolean;
       };
 
       // 统一转换所有门店数据格式，并清理重复的省市区信息
@@ -265,6 +272,22 @@ export async function POST(request: NextRequest) {
             message: filterMessage,
             filteredByLength: filteredByNameLength,
             filteredByKeyword,
+          },
+          { status: 400 }
+        );
+      }
+
+      // 城市一致性校验：大部分记录都不属于收集点所在城市时，视为选错收集点，拒绝导入
+      // （前端让用户显式确认后会带 forceCityMismatch: true）
+      const cityCheck = checkCityConsistency(stores, collectionPoint.city);
+      if (cityCheck.blocked && !forceCityMismatch) {
+        return NextResponse.json(
+          {
+            code: "CITY_MISMATCH",
+            message: `${cityCheck.mismatch} of ${cityCheck.total} stores do not belong to ${collectionPoint.city}; confirm the target collection point`,
+            collectionPointCity: collectionPoint.city,
+            mismatchCount: cityCheck.mismatch,
+            total: cityCheck.total,
           },
           { status: 400 }
         );
