@@ -307,6 +307,7 @@
     "year": "年份",
     "month": "月份",
     "targetWeight": "目标重量",
+    "transferTargetWeight": "目标卸车净重",
     "actualWeight": "实际重量（kg）",
     "collectionPoint": "收集点",
     "status": "状态",

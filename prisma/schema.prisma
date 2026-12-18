@@ -263,7 +263,8 @@ model TransferTask {
 
   transferRecords TransferRecord[]
 
-  @@unique([collectionPointId, startDate, endDate])
+  // 同一收集点可以按不同工厂（年审周期不同）分别建任务
+  @@unique([collectionPointId, factoryId, startDate, endDate])
   @@map("transfer_tasks")
 }
 
