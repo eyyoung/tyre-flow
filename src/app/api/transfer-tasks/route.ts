@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { Prisma } from '@prisma/client';
 import prisma from '@/lib/db';
 import { withMiddlewares, standardMiddlewares } from '@/lib/middleware';
-import { executeTransferTask } from '@/lib/transfer-generator';
+import { assertValidTargetLoss, executeTransferTask } from '@/lib/transfer-generator';
 import { assertSufficientInventory, getInventorySummary } from '@/lib/inventory';
 
 const TASK_NO_MAX_ATTEMPTS = 3;
@@ -109,9 +109,14 @@ export async function POST(request: NextRequest) {
 
     try {
       const body = await request.json();
-      const { collectionPointId, startDate, endDate, targetTonnage, factoryId } = body;
+      const { collectionPointId, startDate, endDate, targetTonnage, targetLoss, factoryId } = body;
       // 目标重量为卸车净重（kg），按磅秤精度取整到 10kg
       const targetWeightKg = Math.round(parseFloat(String(targetTonnage)) / 10) * 10;
+      // 折损合计（kg）可选：为空时按系统损耗率随机
+      const targetLossKg =
+        targetLoss === undefined || targetLoss === null || targetLoss === ''
+          ? null
+          : Math.round(parseFloat(String(targetLoss)) / 10) * 10;
 
       if (!collectionPointId || !startDate || !endDate || !targetTonnage || !factoryId) {
         return NextResponse.json(
@@ -123,6 +128,18 @@ export async function POST(request: NextRequest) {
       if (Number.isNaN(targetWeightKg) || targetWeightKg <= 0) {
         return NextResponse.json(
           { error: '目标重量必须大于 0' },
+          { status: 400 }
+        );
+      }
+
+      try {
+        if (targetLossKg !== null && Number.isNaN(targetLossKg)) {
+          throw new Error('折损合计格式不正确');
+        }
+        assertValidTargetLoss(targetWeightKg, targetLossKg);
+      } catch (error) {
+        return NextResponse.json(
+          { error: error instanceof Error ? error.message : '折损合计不正确' },
           { status: 400 }
         );
       }
@@ -201,7 +218,8 @@ export async function POST(request: NextRequest) {
       });
 
       try {
-        assertSufficientInventory(targetWeightKg, inventory);
+        // 装车净重合计 = 卸车 + 折损，按它扣库存
+        assertSufficientInventory(targetWeightKg + (targetLossKg ?? 0), inventory);
       } catch (error) {
         return NextResponse.json(
           {
@@ -226,6 +244,7 @@ export async function POST(request: NextRequest) {
               startDate: start,
               endDate: end,
               targetTonnage: targetWeightKg,
+              targetLoss: targetLossKg,
               collectionPointId,
               factoryId,
             },

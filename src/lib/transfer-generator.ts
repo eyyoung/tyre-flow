@@ -6,19 +6,20 @@ import {
   toDateParam,
 } from "./inventory";
 import { createSeededRandom } from "./seeded-random";
+import { MAX_MANUAL_LOSS_RATIO, MIN_TRIP_UNLOADING_KG } from "./transfer-rules";
 import {
   getStaggeredWorkdayEndDate,
   getWorkDaysInRange,
 } from "./staggered-workdays";
 
-/** 每车卸车净重下限（kg）：转移车每趟至少拉 30 吨 */
-export const MIN_TRIP_UNLOADING_KG = 30000;
 /** 单车装车净重上限 = 额定载重 × 105%（转移允许轻微超载） */
 const MAX_LOAD_FACTOR = 1.05;
 /** 各车卸车净重围绕平均值的随机波动幅度 */
 const TRIP_WEIGHT_JITTER = 0.03;
 /** 磅秤精度（kg） */
 const SCALE_STEP_KG = 10;
+/** 手填折损时，单车折损率最多为平均折损率的 2 倍 */
+const MANUAL_LOSS_SPREAD = 2;
 
 interface TransferRecordData {
   recordNo: string;
@@ -71,6 +72,8 @@ export interface TransferGenerationParams {
   endDate: Date;
   /** 目标卸车净重（kg），生成结果的卸车净重合计严格等于该值 */
   targetUnloadingKg: number;
+  /** 目标折损合计（kg）；给了就严格等于该值，为空时按系统损耗率随机 */
+  targetLossKg?: number | null;
   factoryName?: string;
 }
 
@@ -141,14 +144,38 @@ function getMaxLoadingKg(vehicle: TransferVehicle): number {
 }
 
 /**
- * 单车卸车净重范围：不低于 30 吨，且按最大损耗反推的装车净重不超过额定载重的 105%
+ * 单车卸车净重范围：不低于 30 吨，且加上该车可能分到的最大折损后，装车净重不超过额定载重的 105%。
+ * manualLossPerKg 为空时按系统最大损耗率预留；否则按手填折损（每公斤卸车净重的折损）的 2 倍预留。
  */
 function getTripBounds(
   vehicle: TransferVehicle,
-  lossRatioMax: number
+  lossRatioMax: number,
+  manualLossPerKg: number | null
 ): TripBounds {
-  const max = floorToNearest10(getMaxLoadingKg(vehicle) * (1 - lossRatioMax));
+  const maxLoading = getMaxLoadingKg(vehicle);
+  const max =
+    manualLossPerKg === null
+      ? floorToNearest10(maxLoading * (1 - lossRatioMax))
+      : floorToNearest10(maxLoading / (1 + MANUAL_LOSS_SPREAD * manualLossPerKg));
   return { min: Math.min(MIN_TRIP_UNLOADING_KG, max), max };
+}
+
+/** 校验手填的折损合计（kg）：不为负，且不超过卸车净重合计的 3% */
+export function assertValidTargetLoss(
+  targetUnloadingKg: number,
+  targetLossKg: number | null | undefined
+): void {
+  if (targetLossKg === null || targetLossKg === undefined) return;
+  if (!Number.isFinite(targetLossKg) || targetLossKg < 0) {
+    throw new Error("折损合计不能为负数");
+  }
+  if (targetLossKg > targetUnloadingKg * MAX_MANUAL_LOSS_RATIO) {
+    throw new Error(
+      `折损合计 ${formatTons(targetLossKg)} 吨超过卸车净重合计的 ${
+        MAX_MANUAL_LOSS_RATIO * 100
+      }%（${formatTons(targetUnloadingKg * MAX_MANUAL_LOSS_RATIO)} 吨），请检查是否填错`
+    );
+  }
 }
 
 /**
@@ -189,27 +216,32 @@ export function planTripCount(
 
 /**
  * 把总重拆到每一车：各车带随机波动，但合计严格等于 totalKg，且每车不越界。
- * 所有重量都是 10kg 的整数倍。
+ * 默认各车平均分；给了 weights 则按权重比例分。所有重量都是 10kg 的整数倍。
  */
 export function distributeExactTotal(
   totalKg: number,
   bounds: TripBounds[],
-  random: () => number
+  random: () => number,
+  options: { weights?: number[]; label?: string } = {}
 ): number[] {
+  const { weights, label = "目标卸车净重" } = options;
   const total = Math.round(totalKg / SCALE_STEP_KG);
   const lows = bounds.map((b) => Math.ceil(b.min / SCALE_STEP_KG));
   const highs = bounds.map((b) => Math.floor(b.max / SCALE_STEP_KG));
 
   if (bounds.length === 0 || total < sum(lows) || total > sum(highs)) {
     throw new Error(
-      `目标卸车净重 ${formatTons(totalKg)} 吨无法按现有车辆拆分到 ${bounds.length} 个车次`
+      `${label} ${formatTons(totalKg)} 吨无法按现有车辆拆分到 ${bounds.length} 个车次`
     );
   }
 
   const mean = total / bounds.length;
+  const weightSum = weights ? sum(weights) : 0;
   const units = bounds.map((_, i) => {
+    const preferred =
+      weights && weightSum > 0 ? (total * weights[i]) / weightSum : mean;
     const jitter = (random() * 2 - 1) * TRIP_WEIGHT_JITTER;
-    return Math.min(highs[i], Math.max(lows[i], Math.round(mean * (1 + jitter))));
+    return Math.min(highs[i], Math.max(lows[i], Math.round(preferred * (1 + jitter))));
   });
 
   // 把与目标的差额分摊到还有余量的车上，直到合计正好等于目标
@@ -277,6 +309,13 @@ export async function generateTransferData(
     factoryName = "再生资源加工厂",
   } = params;
   const targetKg = roundToNearest10(params.targetUnloadingKg);
+  const targetLossKg =
+    params.targetLossKg === null || params.targetLossKg === undefined
+      ? null
+      : roundToNearest10(params.targetLossKg);
+  assertValidTargetLoss(targetKg, targetLossKg);
+  // 手填折损时，每公斤卸车净重对应的平均折损
+  const manualLossPerKg = targetLossKg === null ? null : targetLossKg / targetKg;
 
   const config = await getConfig();
 
@@ -320,12 +359,19 @@ export async function generateTransferData(
 
   // ---- 1. 车次 ----
   const vehicleBounds = new Map(
-    transferVehicles.map((v) => [v.id, getTripBounds(v, config.lossRatioMax)])
+    transferVehicles.map((v) => [
+      v.id,
+      getTripBounds(v, config.lossRatioMax, manualLossPerKg),
+    ])
   );
   const allBounds = [...vehicleBounds.values()];
   const avgTripMin = sum(allBounds.map((b) => b.min)) / allBounds.length;
   const avgTripMax = sum(allBounds.map((b) => b.max)) / allBounds.length;
-  const avgLossRatio = (config.lossRatioMin + config.lossRatioMax) / 2;
+  // 平均损耗占装车净重的比例
+  const avgLossRatio =
+    manualLossPerKg === null
+      ? (config.lossRatioMin + config.lossRatioMax) / 2
+      : manualLossPerKg / (1 + manualLossPerKg);
   const nominalTripKg =
     (sum(transferVehicles.map((v) => v.maxLoad)) / transferVehicles.length) *
     (1 - avgLossRatio);
@@ -436,38 +482,66 @@ export async function generateTransferData(
     weightRandom
   );
 
-  // ---- 6. 组装记录 ----
-  const transferRecords = tripDays.map((workDay, i): TransferRecordData => {
-    const vehicle = tripVehicles[i];
-    const unloadingNetWeight = unloadingWeights[i];
-    const dateKey = compactDate(workDay);
-
-    // 由卸车净重反推装车净重：装车 = 卸车 / (1 - 损耗率)
+  // ---- 6. 每车的随机明细（抽取顺序固定：损耗率、皮重偏差、单条轮胎重量系数） ----
+  const draws = tripVehicles.map((vehicle) => {
     const lossRatio = randomFloatBetween(
       detailRandom,
       config.lossRatioMin,
       config.lossRatioMax,
       5
     );
-    const loadingNetWeight = Math.min(
-      getMaxLoadingKg(vehicle),
-      Math.max(
-        unloadingNetWeight,
-        roundToNearest10(unloadingNetWeight / (1 - lossRatio))
-      )
-    );
-    const loss = loadingNetWeight - unloadingNetWeight;
+    const tareVariance = vehicle.tareWeightVariance || 50;
+    const tareOffset = randomFloatBetween(detailRandom, -tareVariance, tareVariance);
+    const tireFactor = randomFloatBetween(detailRandom, 0.9, 1.1);
+    return { lossRatio, tareOffset, tireFactor };
+  });
+
+  // ---- 7. 折损 ----
+  const losses =
+    targetLossKg === null || manualLossPerKg === null
+      ? // 自动：由卸车净重反推装车净重，装车 = 卸车 / (1 - 损耗率)
+        unloadingWeights.map((unloading, i) => {
+          const loading = Math.min(
+            getMaxLoadingKg(tripVehicles[i]),
+            Math.max(
+              unloading,
+              roundToNearest10(unloading / (1 - draws[i].lossRatio))
+            )
+          );
+          return loading - unloading;
+        })
+      : // 手填：折损合计严格等于目标，按「卸车净重 × 随机损耗率」的比例分到各车
+        distributeExactTotal(
+          targetLossKg,
+          unloadingWeights.map((unloading, i) => ({
+            min: 0,
+            max: Math.min(
+              floorToNearest10(getMaxLoadingKg(tripVehicles[i]) - unloading),
+              Math.ceil((MANUAL_LOSS_SPREAD * manualLossPerKg * unloading) / SCALE_STEP_KG) *
+                SCALE_STEP_KG
+            ),
+          })),
+          weightRandom,
+          {
+            weights: unloadingWeights.map((unloading, i) => unloading * draws[i].lossRatio),
+            label: "折损合计",
+          }
+        );
+
+  // ---- 8. 组装记录 ----
+  const transferRecords = tripDays.map((workDay, i): TransferRecordData => {
+    const vehicle = tripVehicles[i];
+    const { tareOffset, tireFactor } = draws[i];
+    const unloadingNetWeight = unloadingWeights[i];
+    const loss = losses[i];
+    const loadingNetWeight = unloadingNetWeight + loss;
+    const dateKey = compactDate(workDay);
 
     // 皮重（带随机微调），毛重 = 卸车净重 + 皮重
-    const tareVariance = vehicle.tareWeightVariance || 50;
-    const tareWeight = roundToNearest10(
-      vehicle.tareWeight +
-        randomFloatBetween(detailRandom, -tareVariance, tareVariance)
-    );
+    const tareWeight = roundToNearest10(vehicle.tareWeight + tareOffset);
     const grossWeight = roundToNearest10(unloadingNetWeight + tareWeight);
 
-    const avgTireWeight =
-      config.tireWeightKg * randomFloatBetween(detailRandom, 0.9, 1.1);
+    const avgTireWeight = config.tireWeightKg * tireFactor;
     const tireCount = Math.max(500, Math.round(loadingNetWeight / avgTireWeight));
 
     const recordIndex = takeNextIndex(usedRecordIndexes, dateKey);
@@ -516,7 +590,11 @@ export async function executeTransferTask(
       endDate: toDateParam(task.endDate),
       excludeTransferTaskId: taskId,
     });
-    assertSufficientInventory(task.targetTonnage, inventory);
+    // 库存按装车净重出库：手填折损时装车净重合计 = 卸车 + 折损，可以先行校验
+    assertSufficientInventory(
+      task.targetTonnage + (task.targetLoss ?? 0),
+      inventory
+    );
 
     const { transferRecords } = await generateTransferData({
       taskId,
@@ -525,6 +603,7 @@ export async function executeTransferTask(
       startDate: task.startDate,
       endDate: task.endDate,
       targetUnloadingKg: task.targetTonnage,
+      targetLossKg: task.targetLoss,
       factoryName: task.factory?.name ?? "再生资源加工厂",
     });
 

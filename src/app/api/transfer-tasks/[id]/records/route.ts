@@ -23,7 +23,7 @@ export async function GET(
               select: { plateNumber: true },
             },
           },
-          orderBy: { transferDate: 'asc' },
+          orderBy: [{ transferDate: 'asc' }, { recordNo: 'asc' }],
           skip: (page - 1) * pageSize,
           take: pageSize,
         }),

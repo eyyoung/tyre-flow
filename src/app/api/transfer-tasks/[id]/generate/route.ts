@@ -25,7 +25,25 @@ export async function POST(
           { status: 404 }
         );
       }
-      
+
+      // 有手工修改过的记录时，重新生成会覆盖它们：需要前端确认后带 force=1 再调用
+      const force = new URL(request.url).searchParams.get('force') === '1';
+      if (!force) {
+        const editedCount = await ctx.prisma.transferRecord.count({
+          where: { taskId: id, editedAt: { not: null } },
+        });
+        if (editedCount > 0) {
+          return NextResponse.json(
+            {
+              error: `该任务有 ${editedCount} 条手工修改过的记录，重新生成会覆盖这些修改`,
+              editedCount,
+              requiresConfirm: true,
+            },
+            { status: 409 }
+          );
+        }
+      }
+
       const summary = await executeTransferTask(id);
 
       return NextResponse.json({ message: '转移记录生成成功', summary });

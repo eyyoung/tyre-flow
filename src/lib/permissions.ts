@@ -72,6 +72,7 @@ export const LEDGER_TASK = {
  */
 export const TRANSFER_TASK = {
   CREATE: 'transfer-task:create',
+  EDIT: 'transfer-task:edit', // 手工修改转移记录的重量
   DELETE: 'transfer-task:delete',
 } as const;
 
@@ -164,6 +165,7 @@ export const rolePermissions: Record<string, Permission[]> = {
     LEDGER_TASK.CREATE,
     LEDGER_TASK.DELETE,
     TRANSFER_TASK.CREATE,
+    TRANSFER_TASK.EDIT,
     TRANSFER_TASK.DELETE,
     FACTORY.CREATE,
     FACTORY.EDIT,
