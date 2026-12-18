@@ -42,7 +42,11 @@ import { useCollectionPoint } from '@/contexts/CollectionPointContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { TRANSFER_TASK } from '@/lib/permissions';
 import { getStaggeredWorkdayEndDate } from '@/lib/staggered-workdays';
-import { MAX_MANUAL_LOSS_RATIO } from '@/lib/transfer-rules';
+import {
+  MAX_MANUAL_LOSS_RATIO,
+  UNLOADING_TOTAL_TOLERANCE,
+  getUnloadingTotalRange,
+} from '@/lib/transfer-rules';
 
 const { Title, Text } = Typography;
 const { RangePicker } = DatePicker;
@@ -163,6 +167,16 @@ export default function TransferLedgerPage() {
 
   const formatWeightTons = (weightKg: number, precision = 2) => {
     return `${formatNumber(weightKg / 1000, precision)} t`;
+  };
+
+  // 手填折损时的装车净重合计区间（吨）：卸车净重合计在目标 ±3% 内浮动，上限不超过可转移库存
+  const formatLoadingTotalRange = (targetTons: number, lossTons: number) => {
+    const lossKg = Math.round((lossTons * 1000) / 10) * 10;
+    const range = getUnloadingTotalRange(Math.round((targetTons * 1000) / 10) * 10);
+    const maxLoadingKg = inventory
+      ? Math.min(range.max + lossKg, inventory.availableWeight)
+      : range.max + lossKg;
+    return `${formatNumber((range.min + lossKg) / 1000)} ~ ${formatNumber(maxLoadingKg / 1000)}`;
   };
 
   const fetchData = useCallback(async () => {
@@ -869,9 +883,12 @@ export default function TransferLedgerPage() {
               label={t('ledgers.transferTargetWeight')}
               required
               extra={
-                inventory
-                  ? `${t('ledgers.availableTransferWeight')}: ${formatWeightTons(inventory.availableWeight)}`
-                  : undefined
+                <>
+                  <div>{t('ledgers.transferTargetTolerance', { percent: UNLOADING_TOTAL_TOLERANCE * 100 })}</div>
+                  {inventory && (
+                    <div>{`${t('ledgers.availableTransferWeight')}: ${formatWeightTons(inventory.availableWeight)}`}</div>
+                  )}
+                </>
               }
             >
               <Space.Compact>
@@ -912,7 +929,7 @@ export default function TransferLedgerPage() {
               label={t('ledgers.transferTargetLoss')}
               extra={
                 targetLossValue != null && targetTonnageValue != null
-                  ? `${t('ledgers.transferLoadingTotal')}: ${formatNumber(targetTonnageValue + targetLossValue)} t`
+                  ? `${t('ledgers.transferLoadingTotal')}: ${formatLoadingTotalRange(targetTonnageValue, targetLossValue)} t`
                   : t('ledgers.transferTargetLossHint')
               }
             >

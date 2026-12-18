@@ -309,6 +309,7 @@
     "targetWeight": "目标重量",
     "transferTargetWeight": "目标卸车净重",
     "transferTargetWeightRequired": "请输入目标卸车净重",
+    "transferTargetTolerance": "生成的卸车净重合计会在目标的 ±{percent}% 内浮动",
     "transferTargetLoss": "折损合计",
     "transferTargetLossHint": "选填。留空则按系统损耗率自动生成",
     "transferLoadingTotal": "装车净重合计",

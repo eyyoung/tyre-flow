@@ -6,7 +6,12 @@ import {
   toDateParam,
 } from "./inventory";
 import { createSeededRandom } from "./seeded-random";
-import { MAX_MANUAL_LOSS_RATIO, MIN_TRIP_UNLOADING_KG } from "./transfer-rules";
+import {
+  MAX_MANUAL_LOSS_RATIO,
+  MIN_TRIP_UNLOADING_KG,
+  UNLOADING_TOTAL_TOLERANCE,
+  getUnloadingTotalRange,
+} from "./transfer-rules";
 import {
   getStaggeredWorkdayEndDate,
   getWorkDaysInRange,
@@ -70,10 +75,12 @@ export interface TransferGenerationParams {
   factoryId: string | null;
   startDate: Date;
   endDate: Date;
-  /** 目标卸车净重（kg），生成结果的卸车净重合计严格等于该值 */
+  /** 目标卸车净重（kg），生成结果的卸车净重合计在该值 ±3% 内浮动 */
   targetUnloadingKg: number;
   /** 目标折损合计（kg）；给了就严格等于该值，为空时按系统损耗率随机 */
   targetLossKg?: number | null;
+  /** 可转移库存（kg）：装车净重合计不能超过它，卸车净重合计的浮动上限会相应收窄 */
+  maxLoadingKg?: number;
   factoryName?: string;
 }
 
@@ -128,6 +135,10 @@ function floorToNearest10(value: number): number {
   return Math.floor(value / SCALE_STEP_KG) * SCALE_STEP_KG;
 }
 
+function ceilToNearest10(value: number): number {
+  return Math.ceil(value / SCALE_STEP_KG) * SCALE_STEP_KG;
+}
+
 async function getConfig(): Promise<GeneratorConfig> {
   const configs = await prisma.systemConfig.findMany();
   const configMap = new Map(configs.map((c) => [c.key, c.value]));
@@ -178,40 +189,90 @@ export function assertValidTargetLoss(
   }
 }
 
-/**
- * 计算车次：每车卸车净重都要落在 [tripMinKg, tripMaxKg] 内，
- * 在可行范围里选最接近“每车装满”的车次。
- */
-export function planTripCount(
-  targetKg: number,
-  tripMinKg: number,
-  tripMaxKg: number,
-  nominalTripKg: number
-): number {
-  const minTrips = Math.max(1, Math.ceil(targetKg / tripMaxKg));
-  const maxTrips = Math.floor(targetKg / tripMinKg);
+export interface UnloadingPlan {
+  /** 卸车净重合计（kg） */
+  totalKg: number;
+  /** 车次 */
+  trips: number;
+}
 
-  if (minTrips > maxTrips) {
-    const options: string[] = [];
-    if (maxTrips >= 1) {
-      options.push(
-        `${formatTons(maxTrips * tripMinKg)}~${formatTons(maxTrips * tripMaxKg)} 吨`
-      );
-    }
-    options.push(
-      `${formatTons((maxTrips + 1) * tripMinKg)}~${formatTons(
-        (maxTrips + 1) * tripMaxKg
-      )} 吨`
-    );
-    throw new Error(
-      `目标卸车净重 ${formatTons(targetKg)} 吨无法拆成整车：每车卸车净重需在 ` +
-        `${formatTons(tripMinKg)}~${formatTons(tripMaxKg)} 吨之间，` +
-        `请改为 ${options.join(" 或 ")}`
-    );
+export interface UnloadingPlanParams {
+  /** 用户填的目标卸车净重（kg），只用于报错提示 */
+  targetKg: number;
+  /** 卸车净重合计允许的范围（kg，10kg 的整数倍） */
+  range: TripBounds;
+  /** 随机抽到的合计（kg），拆得成整车时就用它 */
+  desiredKg: number;
+  tripMinKg: number;
+  tripMaxKg: number;
+  /** 每车“装满”时的卸车净重，用来挑车次 */
+  nominalTripKg: number;
+  /** 范围上限是否已按可转移库存收窄，只用于报错提示 */
+  cappedByInventory?: boolean;
+}
+
+/**
+ * 确定卸车净重合计和车次。
+ *
+ * 合计取 range 内随机抽到的 desiredKg；它拆不成整车时（每车卸车净重要落在
+ * [tripMinKg, tripMaxKg] 内，车次少时相邻车次之间会有空档），挪到 range 内最近的可拆值。
+ * 车次在可行范围里选最接近“每车装满”的。整个 range 都拆不成整车时报错，并给出可用的目标值。
+ */
+export function planUnloadingTotal(params: UnloadingPlanParams): UnloadingPlan {
+  const { range, desiredKg, tripMinKg, tripMaxKg, nominalTripKg } = params;
+  // 合计为 totalKg 时可行的车次区间；容差用来吸收浮点误差
+  const tripRange = (totalKg: number) => ({
+    low: Math.max(1, Math.ceil(totalKg / tripMaxKg - 1e-9)),
+    high: Math.floor(totalKg / tripMinKg + 1e-9),
+  });
+
+  const overall = {
+    low: tripRange(range.min).low,
+    high: tripRange(range.max).high,
+  };
+  if (overall.low > overall.high) {
+    throw new Error(unsplittableTargetMessage(params, overall.high));
   }
 
-  const preferredTrips = Math.round(targetKg / nominalTripKg);
-  return Math.min(maxTrips, Math.max(minTrips, preferredTrips));
+  let totalKg = Math.min(range.max, Math.max(range.min, roundToNearest10(desiredKg)));
+  let { low, high } = tripRange(totalKg);
+
+  if (low > high) {
+    // 落在 high 车次的上限和 high + 1 车次的下限之间：取离抽到的值更近的一边
+    const candidates: number[] = [];
+    if (high >= 1 && high >= overall.low) {
+      candidates.push(Math.max(range.min, floorToNearest10(high * tripMaxKg)));
+    }
+    if (low <= overall.high) {
+      candidates.push(Math.min(range.max, ceilToNearest10(low * tripMinKg)));
+    }
+    totalKg = candidates.reduce((best, candidate) =>
+      Math.abs(candidate - desiredKg) < Math.abs(best - desiredKg) ? candidate : best
+    );
+    ({ low, high } = tripRange(totalKg));
+  }
+
+  const preferredTrips = Math.round(totalKg / nominalTripKg);
+  return { totalKg, trips: Math.min(high, Math.max(low, preferredTrips)) };
+}
+
+/** 目标拆不成整车时的提示：给出 maxTrips 车和 maxTrips + 1 车各自能用的目标范围 */
+function unsplittableTargetMessage(params: UnloadingPlanParams, maxTrips: number): string {
+  const { targetKg, range, tripMinKg, tripMaxKg, cappedByInventory } = params;
+  // n 车能拆出的合计是 [n × 下限, n × 上限]；目标浮动 ±3% 后与之相交即可。两端各让 10kg 防止取整踩线
+  const targetRangeFor = (trips: number) =>
+    `${formatTons(ceilToNearest10((trips * tripMinKg) / (1 + UNLOADING_TOTAL_TOLERANCE)) + SCALE_STEP_KG)}~` +
+    `${formatTons(floorToNearest10((trips * tripMaxKg) / (1 - UNLOADING_TOTAL_TOLERANCE)) - SCALE_STEP_KG)} 吨`;
+  const options = maxTrips >= 1 ? [targetRangeFor(maxTrips)] : [];
+  options.push(targetRangeFor(maxTrips + 1));
+
+  return (
+    `目标卸车净重 ${formatTons(targetKg)} 吨无法拆成整车：卸车净重合计需在 ` +
+    `${formatTons(range.min)}~${formatTons(range.max)} 吨之间（目标 ±${
+      UNLOADING_TOTAL_TOLERANCE * 100
+    }%${cappedByInventory ? "，上限受可转移库存限制" : ""}），每车卸车净重需在 ` +
+    `${formatTons(tripMinKg)}~${formatTons(tripMaxKg)} 吨之间，请把目标改为 ${options.join(" 或 ")}`
+  );
 }
 
 /**
@@ -292,7 +353,7 @@ function addUsedIndex(
 /**
  * 生成转移台账数据
  *
- * - 卸车净重合计严格等于目标值，每车卸车净重不低于 30 吨、装车不超过额定载重 105%
+ * - 卸车净重合计在目标值 ±3% 内随机浮动（不超过可转移库存），每车卸车净重不低于 30 吨、装车不超过额定载重 105%
  * - 随机数由“收集点 + 工厂 + 起止日期”决定：参数不变，重新生成的结果完全一样
  * - 记录编号按“收集点 + 日期”、磅单号按“工厂 + 日期”跨任务取未占用序号，避免多个任务撞号
  * - 派车时把其他任务当天已占用的车辆算进去，尽量不让同一辆车同一天跑多个任务
@@ -357,7 +418,19 @@ export async function generateTransferData(
     throw new Error("所选日期范围内没有工作日");
   }
 
-  // ---- 1. 车次 ----
+  // 随机数：同样的“收集点 + 工厂 + 起止日期”总是得到同样的结果。各用途分开取，互不影响
+  const seedKey = [
+    collectionPointId,
+    factoryId ?? "",
+    toDateParam(startDate),
+    toDateParam(endDate),
+  ].join("|");
+  const totalRandom = createSeededRandom(`${seedKey}|total`);
+  const scheduleRandom = createSeededRandom(`${seedKey}|schedule`);
+  const weightRandom = createSeededRandom(`${seedKey}|weight`);
+  const detailRandom = createSeededRandom(`${seedKey}|detail`);
+
+  // ---- 1. 卸车净重合计和车次 ----
   const vehicleBounds = new Map(
     transferVehicles.map((v) => [
       v.id,
@@ -375,12 +448,44 @@ export async function generateTransferData(
   const nominalTripKg =
     (sum(transferVehicles.map((v) => v.maxLoad)) / transferVehicles.length) *
     (1 - avgLossRatio);
-  const totalTrips = planTripCount(
+
+  const targetRange = getUnloadingTotalRange(targetKg);
+  const range: TripBounds = { ...targetRange };
+  let cappedByInventory = false;
+  if (params.maxLoadingKg !== undefined) {
+    // 装车净重合计不能超过可转移库存。手填折损时装车 = 卸车 + 折损；
+    // 自动折损时每车装车最多为 卸车 / (1 - 最大损耗率)，再加上每车 10kg 的取整余量
+    const maxTrips = Math.floor(range.max / avgTripMin);
+    const inventoryCap =
+      targetLossKg !== null
+        ? floorToNearest10(params.maxLoadingKg - targetLossKg)
+        : floorToNearest10(
+            (params.maxLoadingKg - SCALE_STEP_KG * maxTrips) * (1 - config.lossRatioMax)
+          );
+    if (inventoryCap < range.min) {
+      throw new Error(
+        `可转移库存不足：卸车净重合计最少 ${formatTons(range.min)} 吨（目标下浮 ${
+          UNLOADING_TOTAL_TOLERANCE * 100
+        }%），加上途中损耗后超过当前可转移的 ${formatTons(params.maxLoadingKg)} 吨`
+      );
+    }
+    if (inventoryCap < range.max) {
+      range.max = inventoryCap;
+      cappedByInventory = true;
+    }
+  }
+
+  // 在完整的 ±3% 范围里抽，再收进库存上限：库存充足时结果与库存多少无关
+  const plan = planUnloadingTotal({
     targetKg,
-    avgTripMin,
-    avgTripMax,
-    nominalTripKg
-  );
+    range,
+    desiredKg: targetRange.min + totalRandom() * (targetRange.max - targetRange.min),
+    tripMinKg: avgTripMin,
+    tripMaxKg: avgTripMax,
+    nominalTripKg,
+    cappedByInventory,
+  });
+  const totalTrips = plan.trips;
 
   // ---- 2. 车次均匀分配到工作日（累积分配） ----
   const tripDays: Date[] = [];
@@ -454,16 +559,6 @@ export async function generateTransferData(
   }
 
   // ---- 4. 派车：优先当天用得最少的车 ----
-  const seedKey = [
-    collectionPointId,
-    factoryId ?? "",
-    toDateParam(startDate),
-    toDateParam(endDate),
-  ].join("|");
-  const scheduleRandom = createSeededRandom(`${seedKey}|schedule`);
-  const weightRandom = createSeededRandom(`${seedKey}|weight`);
-  const detailRandom = createSeededRandom(`${seedKey}|detail`);
-
   const tripVehicles = tripDays.map((day) => {
     const dayKey = formatLocalDate(day);
     const usageOf = (v: TransferVehicle) =>
@@ -475,11 +570,20 @@ export async function generateTransferData(
     return vehicle;
   });
 
-  // ---- 5. 拆分重量：卸车净重合计严格等于目标 ----
+  // ---- 5. 拆分重量：各车卸车净重之和等于第 1 步定下的合计 ----
+  // 车次是按各车平均上下限算的；派车后按实际车辆的上下限再收一次，混用不同载重的车时也拆得开
+  const tripBounds = tripVehicles.map((v) => vehicleBounds.get(v.id)!);
+  const feasibleMin = Math.max(range.min, sum(tripBounds.map((b) => b.min)));
+  const feasibleMax = Math.min(range.max, sum(tripBounds.map((b) => b.max)));
+  const unloadingTotalKg =
+    feasibleMin <= feasibleMax
+      ? Math.min(feasibleMax, Math.max(feasibleMin, plan.totalKg))
+      : plan.totalKg;
   const unloadingWeights = distributeExactTotal(
-    targetKg,
-    tripVehicles.map((v) => vehicleBounds.get(v.id)!),
-    weightRandom
+    unloadingTotalKg,
+    tripBounds,
+    weightRandom,
+    { label: "卸车净重合计" }
   );
 
   // ---- 6. 每车的随机明细（抽取顺序固定：损耗率、皮重偏差、单条轮胎重量系数） ----
@@ -590,7 +694,8 @@ export async function executeTransferTask(
       endDate: toDateParam(task.endDate),
       excludeTransferTaskId: taskId,
     });
-    // 库存按装车净重出库：手填折损时装车净重合计 = 卸车 + 折损，可以先行校验
+    // 库存按装车净重出库，先校验目标本身放得下（装车 = 卸车 + 折损）；
+    // 合计向上浮动的部分在生成时按库存收窄，不会因为浮动超出库存而失败
     assertSufficientInventory(
       task.targetTonnage + (task.targetLoss ?? 0),
       inventory
@@ -604,6 +709,7 @@ export async function executeTransferTask(
       endDate: task.endDate,
       targetUnloadingKg: task.targetTonnage,
       targetLossKg: task.targetLoss,
+      maxLoadingKg: inventory.availableWeight,
       factoryName: task.factory?.name ?? "再生资源加工厂",
     });
 

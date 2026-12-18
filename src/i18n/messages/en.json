@@ -309,6 +309,7 @@
     "targetWeight": "Target Weight",
     "transferTargetWeight": "Target Unloading Net Weight",
     "transferTargetWeightRequired": "Please enter the target unloading net weight",
+    "transferTargetTolerance": "The generated unloading total varies within ±{percent}% of the target",
     "transferTargetLoss": "Total Loss",
     "transferTargetLossHint": "Optional. Leave blank to use the system loss rate",
     "transferLoadingTotal": "Total loading net weight",
