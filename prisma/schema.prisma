@@ -246,7 +246,8 @@ model TransferTask {
   taskNo             String          @unique // 任务编号
   startDate          DateTime        // 开始日期
   endDate            DateTime        // 结束日期
-  targetTonnage      Float           // 目标重量（kg）
+  targetTonnage      Float           // 目标卸车净重合计（kg）
+  targetLoss         Float?          // 目标折损合计（kg）；为空时按系统损耗率随机
   actualTonnage      Float?          // 装车总重量（kg）
   unloadingTonnage   Float?          // 卸车总重量（kg）
   totalLoss          Float?          // 总折损（kg）
@@ -361,6 +362,7 @@ model TransferRecord {
   loss               Float        // 折损（kg）
   weighbridgeNo      String?      // 磅单号
   remarks            String?
+  editedAt           DateTime?    // 手工修改重量的时间；为空表示系统生成
   createdAt          DateTime     @default(now())
 
   @@index([taskId])

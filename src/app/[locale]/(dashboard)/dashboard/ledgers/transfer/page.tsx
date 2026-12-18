@@ -33,6 +33,7 @@ import {
   SwapOutlined,
   EyeOutlined,
   CheckCircleOutlined,
+  EditOutlined,
 } from '@ant-design/icons';
 import { useTranslations, useLocale } from 'next-intl';
 import type { ColumnsType } from 'antd/es/table';
@@ -41,6 +42,7 @@ import { useCollectionPoint } from '@/contexts/CollectionPointContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { TRANSFER_TASK } from '@/lib/permissions';
 import { getStaggeredWorkdayEndDate } from '@/lib/staggered-workdays';
+import { MAX_MANUAL_LOSS_RATIO } from '@/lib/transfer-rules';
 
 const { Title, Text } = Typography;
 const { RangePicker } = DatePicker;
@@ -51,6 +53,7 @@ interface TransferTask {
   startDate: string;
   endDate: string;
   targetTonnage: number;
+  targetLoss: number | null;
   actualTonnage: number | null;
   unloadingTonnage: number | null;
   totalLoss: number | null;
@@ -89,7 +92,14 @@ interface TransferRecord {
   unloadingNetWeight: number;
   loss: number;
   weighbridgeNo: string | null;
+  editedAt: string | null;
   vehicle: { plateNumber: string };
+}
+
+interface RecordEditValues {
+  loadingNetWeight: number | null;
+  unloadingNetWeight: number | null;
+  loss: number | null;
 }
 
 interface GenerationSummary {
@@ -113,7 +123,7 @@ interface InventorySummary {
 export default function TransferLedgerPage() {
   const t = useTranslations();
   const locale = useLocale();
-  const { message } = App.useApp();
+  const { message, modal } = App.useApp();
   const { currentCollectionPoint } = useCollectionPoint();
   const { can } = useAuth();
   const [loading, setLoading] = useState(false);
@@ -136,7 +146,12 @@ export default function TransferLedgerPage() {
   const [factories, setFactories] = useState<FactoryOption[]>([]);
   const [inventory, setInventory] = useState<InventorySummary | null>(null);
   const [inventoryLoading, setInventoryLoading] = useState(false);
+  const [editingRecord, setEditingRecord] = useState<TransferRecord | null>(null);
+  const [savingRecord, setSavingRecord] = useState(false);
   const [form] = Form.useForm();
+  const [editForm] = Form.useForm<RecordEditValues>();
+  const targetTonnageValue = Form.useWatch('targetTonnage', form);
+  const targetLossValue = Form.useWatch('targetLoss', form);
   const selectedDateRange = Form.useWatch('dateRange', form);
   const selectedStartDate = selectedDateRange?.[0]?.format('YYYY-MM-DD');
   const selectedEndDate = selectedDateRange?.[1]?.format('YYYY-MM-DD');
@@ -308,6 +323,10 @@ export default function TransferLedgerPage() {
           startDate: startDate.format('YYYY-MM-DD'),
           endDate: endDate.format('YYYY-MM-DD'),
           targetTonnage: Math.round(values.targetTonnage * 1000),
+          targetLoss:
+            values.targetLoss === undefined || values.targetLoss === null
+              ? null
+              : Math.round(values.targetLoss * 1000),
           factoryId: values.factoryId,
         }),
       });
@@ -329,11 +348,12 @@ export default function TransferLedgerPage() {
     }
   };
 
-  const handleGenerate = async (id: string) => {
+  const handleGenerate = async (id: string, force = false) => {
     try {
-      const response = await fetch(`/api/transfer-tasks/${id}/generate`, {
-        method: 'POST',
-      });
+      const response = await fetch(
+        `/api/transfer-tasks/${id}/generate${force ? '?force=1' : ''}`,
+        { method: 'POST' }
+      );
 
       const result = await response.json();
 
@@ -341,11 +361,83 @@ export default function TransferLedgerPage() {
         setGenerationSummary(result.summary);
         setSuccessModalVisible(true);
         fetchData();
+      } else if (response.status === 409 && result.requiresConfirm) {
+        // 有手工修改过的记录：确认后才覆盖
+        modal.confirm({
+          title: t('ledgers.regenerateOverwriteTitle'),
+          content: result.error,
+          okText: t('ledgers.regenerateOverwriteOk'),
+          okButtonProps: { danger: true },
+          cancelText: t('common.cancel'),
+          onOk: () => handleGenerate(id, true),
+        });
       } else {
         message.error(result.error || t('common.error'));
       }
     } catch {
       message.error(t('common.error'));
+    }
+  };
+
+  const openRecordEditor = (record: TransferRecord) => {
+    setEditingRecord(record);
+    editForm.setFieldsValue({
+      loadingNetWeight: record.loadingNetWeight,
+      unloadingNetWeight: record.unloadingNetWeight,
+      loss: record.loss,
+    });
+  };
+
+  // 折损 = 装车 − 卸车：改装车或卸车时重算折损，改折损时按卸车 + 折损重算装车
+  const handleRecordEditChange = (changed: Partial<RecordEditValues>, all: RecordEditValues) => {
+    if ('loss' in changed) {
+      if (all.unloadingNetWeight != null && all.loss != null) {
+        editForm.setFieldsValue({ loadingNetWeight: all.unloadingNetWeight + all.loss });
+      }
+    } else if (all.loadingNetWeight != null && all.unloadingNetWeight != null) {
+      editForm.setFieldsValue({ loss: all.loadingNetWeight - all.unloadingNetWeight });
+    }
+  };
+
+  const handleSaveRecord = async () => {
+    if (!editingRecord || !selectedTask) return;
+    let values: RecordEditValues;
+    try {
+      values = await editForm.validateFields();
+    } catch {
+      return;
+    }
+
+    setSavingRecord(true);
+    try {
+      const response = await fetch(
+        `/api/transfer-tasks/${selectedTask.id}/records/${editingRecord.id}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            loadingNetWeight: values.loadingNetWeight,
+            unloadingNetWeight: values.unloadingNetWeight,
+          }),
+        }
+      );
+      const result = await response.json();
+      if (!response.ok) {
+        message.error(result.error || t('common.error'));
+        return;
+      }
+
+      setTransferRecords((records) =>
+        records.map((r) => (r.id === result.record.id ? result.record : r))
+      );
+      setSelectedTask((task) => (task ? { ...task, ...result.task } : task));
+      setEditingRecord(null);
+      message.success(t('common.success'));
+      fetchData();
+    } catch {
+      message.error(t('common.error'));
+    } finally {
+      setSavingRecord(false);
     }
   };
 
@@ -577,7 +669,18 @@ export default function TransferLedgerPage() {
   ];
 
   const transferColumns: ColumnsType<TransferRecord> = [
-    { title: t('ledgers.recordNo'), dataIndex: 'recordNo', key: 'recordNo', width: 200, ellipsis: true },
+    {
+      title: t('ledgers.recordNo'),
+      dataIndex: 'recordNo',
+      key: 'recordNo',
+      width: 260,
+      render: (v, record) => (
+        <Space size={4}>
+          <span>{v}</span>
+          {record.editedAt && <Tag color="orange">{t('ledgers.recordEdited')}</Tag>}
+        </Space>
+      ),
+    },
     {
       title: t('ledgers.transferDate'),
       dataIndex: 'transferDate',
@@ -628,6 +731,21 @@ export default function TransferLedgerPage() {
       render: (v) => formatNumber(v, 2),
     },
     { title: t('ledgers.weighbridgeNo'), dataIndex: 'weighbridgeNo', key: 'weighbridgeNo', width: 160, ellipsis: true },
+    ...(can(TRANSFER_TASK.EDIT)
+      ? [
+          {
+            title: t('common.actions'),
+            key: 'actions',
+            width: 110,
+            fixed: 'right' as const,
+            render: (_: unknown, record: TransferRecord) => (
+              <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openRecordEditor(record)}>
+                {t('ledgers.editRecordWeights')}
+              </Button>
+            ),
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -746,22 +864,10 @@ export default function TransferLedgerPage() {
                 optionFilterProp="label"
               />
             </Form.Item>
+            {/* 外层只负责标签和提示；内层 noStyle 的 Form.Item 直接绑定 InputNumber，表单值才是数字而不是输入框里的字符串 */}
             <Form.Item
-              name="targetTonnage"
               label={t('ledgers.transferTargetWeight')}
-              rules={[
-                { required: true },
-                {
-                  validator: async (_, value) => {
-                    if (!inventory || value === undefined || value === null) {
-                      return;
-                    }
-                    if (value * 1000 > inventory.availableWeight) {
-                      throw new Error(t('ledgers.transferExceedsInventory'));
-                    }
-                  },
-                },
-              ]}
+              required
               extra={
                 inventory
                   ? `${t('ledgers.availableTransferWeight')}: ${formatWeightTons(inventory.availableWeight)}`
@@ -769,13 +875,68 @@ export default function TransferLedgerPage() {
               }
             >
               <Space.Compact>
-                <InputNumber
-                  min={0.01}
-                  max={inventory ? Math.max(0, inventory.availableWeight / 1000) : 999999}
-                  step={0.1}
-                  precision={2}
-                  style={{ width: 160 }}
-                />
+                <Form.Item
+                  name="targetTonnage"
+                  noStyle
+                  dependencies={['targetLoss']}
+                  rules={[
+                    { required: true, message: t('ledgers.transferTargetWeightRequired') },
+                    {
+                      validator: async (_, value) => {
+                        if (!inventory || value === undefined || value === null) {
+                          return;
+                        }
+                        // 库存按装车净重扣减：装车 = 卸车 + 折损
+                        const loss = form.getFieldValue('targetLoss') ?? 0;
+                        if ((value + loss) * 1000 > inventory.availableWeight) {
+                          throw new Error(
+                            t(loss ? 'ledgers.transferLoadingExceedsInventory' : 'ledgers.transferExceedsInventory')
+                          );
+                        }
+                      },
+                    },
+                  ]}
+                >
+                  <InputNumber
+                    min={0.01}
+                    max={inventory ? Math.max(0, inventory.availableWeight / 1000) : 999999}
+                    step={0.1}
+                    precision={2}
+                    style={{ width: 160 }}
+                  />
+                </Form.Item>
+                <Button disabled style={{ pointerEvents: 'none' }}>t (吨)</Button>
+              </Space.Compact>
+            </Form.Item>
+            <Form.Item
+              label={t('ledgers.transferTargetLoss')}
+              extra={
+                targetLossValue != null && targetTonnageValue != null
+                  ? `${t('ledgers.transferLoadingTotal')}: ${formatNumber(targetTonnageValue + targetLossValue)} t`
+                  : t('ledgers.transferTargetLossHint')
+              }
+            >
+              <Space.Compact>
+                <Form.Item
+                  name="targetLoss"
+                  noStyle
+                  dependencies={['targetTonnage']}
+                  rules={[
+                    {
+                      validator: async (_, value) => {
+                        const target = form.getFieldValue('targetTonnage');
+                        if (value == null || target == null) return;
+                        if (value > target * MAX_MANUAL_LOSS_RATIO) {
+                          throw new Error(
+                            t('ledgers.transferLossTooLarge', { percent: MAX_MANUAL_LOSS_RATIO * 100 })
+                          );
+                        }
+                      },
+                    },
+                  ]}
+                >
+                  <InputNumber min={0} step={0.01} precision={2} style={{ width: 160 }} />
+                </Form.Item>
                 <Button disabled style={{ pointerEvents: 'none' }}>t (吨)</Button>
               </Space.Compact>
             </Form.Item>
@@ -868,6 +1029,9 @@ export default function TransferLedgerPage() {
               </Descriptions.Item>
               <Descriptions.Item label={t('ledgers.status')}>{getStatusTag(selectedTask.status)}</Descriptions.Item>
               <Descriptions.Item label={`${t('ledgers.transferTargetWeight')}(t)`}>{formatNumber(selectedTask.targetTonnage / 1000)}</Descriptions.Item>
+              <Descriptions.Item label={`${t('ledgers.transferTargetLoss')}(t)`}>
+                {selectedTask.targetLoss !== null ? formatNumber(selectedTask.targetLoss / 1000) : t('ledgers.transferLossAuto')}
+              </Descriptions.Item>
               <Descriptions.Item label={`${t('ledgers.loadingNetWeight')}(t)`}>
                 {selectedTask.actualTonnage !== null ? formatNumber(selectedTask.actualTonnage / 1000) : '-'}
               </Descriptions.Item>
@@ -923,6 +1087,78 @@ export default function TransferLedgerPage() {
               </Button>
             </div>
           </Spin>
+        )}
+      </Modal>
+
+      <Modal
+        title={t('ledgers.editRecordWeights')}
+        open={editingRecord !== null}
+        onOk={handleSaveRecord}
+        onCancel={() => setEditingRecord(null)}
+        confirmLoading={savingRecord}
+        okText={t('common.save')}
+        cancelText={t('common.cancel')}
+        destroyOnHidden
+      >
+        {editingRecord && (
+          <>
+            <Descriptions size="small" column={2} style={{ marginBottom: 16 }}>
+              <Descriptions.Item label={t('ledgers.recordNo')} span={2}>{editingRecord.recordNo}</Descriptions.Item>
+              <Descriptions.Item label={t('ledgers.transferDate')}>
+                {dayjs(editingRecord.transferDate).format('YYYY-MM-DD')}
+              </Descriptions.Item>
+              <Descriptions.Item label={t('vehicles.plateNumber')}>{editingRecord.vehicle.plateNumber}</Descriptions.Item>
+            </Descriptions>
+            <Alert type="info" showIcon style={{ marginBottom: 16 }} message={t('ledgers.editRecordHint')} />
+            <Form
+              form={editForm}
+              layout="vertical"
+              onValuesChange={handleRecordEditChange}
+            >
+              <Form.Item
+                name="loadingNetWeight"
+                label={`${t('ledgers.loadingNetWeight')}(kg)`}
+                rules={[{ required: true }]}
+              >
+                <InputNumber min={1} precision={0} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item
+                name="unloadingNetWeight"
+                label={`${t('ledgers.unloadingNetWeight')}(kg)`}
+                dependencies={['loadingNetWeight']}
+                rules={[
+                  { required: true },
+                  ({ getFieldValue }) => ({
+                    validator: async (_, value) => {
+                      const loadingWeight = getFieldValue('loadingNetWeight');
+                      if (value != null && loadingWeight != null && value > loadingWeight) {
+                        throw new Error(t('ledgers.recordLossNegative'));
+                      }
+                    },
+                  }),
+                ]}
+              >
+                <InputNumber min={1} precision={0} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item
+                name="loss"
+                label={`${t('ledgers.loss')}(kg)`}
+                dependencies={['loadingNetWeight', 'unloadingNetWeight']}
+                rules={[
+                  { required: true },
+                  {
+                    validator: async (_, value) => {
+                      if (value != null && value < 0) {
+                        throw new Error(t('ledgers.recordLossNegative'));
+                      }
+                    },
+                  },
+                ]}
+              >
+                <InputNumber precision={0} style={{ width: '100%' }} />
+              </Form.Item>
+            </Form>
+          </>
         )}
       </Modal>
     </div>
