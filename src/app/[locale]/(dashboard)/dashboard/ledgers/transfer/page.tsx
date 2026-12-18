@@ -307,7 +307,7 @@ export default function TransferLedgerPage() {
           collectionPointId: currentCollectionPoint.id,
           startDate: startDate.format('YYYY-MM-DD'),
           endDate: endDate.format('YYYY-MM-DD'),
-          targetTonnage: values.targetTonnage * 1000,
+          targetTonnage: Math.round(values.targetTonnage * 1000),
           factoryId: values.factoryId,
         }),
       });
@@ -470,7 +470,7 @@ export default function TransferLedgerPage() {
       render: (_, record) => record.factory?.name || '-',
     },
     {
-      title: `${t('ledgers.targetWeight')}(t)`,
+      title: `${t('ledgers.transferTargetWeight')}(t)`,
       dataIndex: 'targetTonnage',
       key: 'targetTonnage',
       width: 130,
@@ -748,7 +748,7 @@ export default function TransferLedgerPage() {
             </Form.Item>
             <Form.Item
               name="targetTonnage"
-              label={t('ledgers.targetWeight')}
+              label={t('ledgers.transferTargetWeight')}
               rules={[
                 { required: true },
                 {
@@ -770,9 +770,10 @@ export default function TransferLedgerPage() {
             >
               <Space.Compact>
                 <InputNumber
-                  min={0.1}
+                  min={0.01}
                   max={inventory ? Math.max(0, inventory.availableWeight / 1000) : 999999}
                   step={0.1}
+                  precision={2}
                   style={{ width: 160 }}
                 />
                 <Button disabled style={{ pointerEvents: 'none' }}>t (吨)</Button>
@@ -866,7 +867,7 @@ export default function TransferLedgerPage() {
                 {formatDateRange(selectedTask.startDate, selectedTask.endDate)}
               </Descriptions.Item>
               <Descriptions.Item label={t('ledgers.status')}>{getStatusTag(selectedTask.status)}</Descriptions.Item>
-              <Descriptions.Item label={`${t('ledgers.targetWeight')}(t)`}>{formatNumber(selectedTask.targetTonnage / 1000)}</Descriptions.Item>
+              <Descriptions.Item label={`${t('ledgers.transferTargetWeight')}(t)`}>{formatNumber(selectedTask.targetTonnage / 1000)}</Descriptions.Item>
               <Descriptions.Item label={`${t('ledgers.loadingNetWeight')}(t)`}>
                 {selectedTask.actualTonnage !== null ? formatNumber(selectedTask.actualTonnage / 1000) : '-'}
               </Descriptions.Item>
@@ -877,11 +878,11 @@ export default function TransferLedgerPage() {
                 {selectedTask.totalLoss !== null ? formatNumber(selectedTask.totalLoss / 1000, 3) : '-'}
               </Descriptions.Item>
               <Descriptions.Item label="完成度">
-                {selectedTask.actualTonnage !== null && (
+                {selectedTask.unloadingTonnage !== null && (
                   <Progress
                     percent={Math.min(
                       100,
-                      Math.round((selectedTask.actualTonnage / selectedTask.targetTonnage) * 100)
+                      Math.round((selectedTask.unloadingTonnage / selectedTask.targetTonnage) * 100)
                     )}
                     size="small"
                     style={{ width: 100 }}

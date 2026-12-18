@@ -307,6 +307,7 @@
     "year": "Year",
     "month": "Month",
     "targetWeight": "Target Weight",
+    "transferTargetWeight": "Target Unloading Net Weight",
     "actualWeight": "Actual Weight (kg)",
     "collectionPoint": "Collection Point",
     "status": "Status",

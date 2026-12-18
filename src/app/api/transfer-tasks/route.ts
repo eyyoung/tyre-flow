@@ -110,7 +110,8 @@ export async function POST(request: NextRequest) {
     try {
       const body = await request.json();
       const { collectionPointId, startDate, endDate, targetTonnage, factoryId } = body;
-      const targetWeightKg = parseFloat(String(targetTonnage));
+      // 目标重量为卸车净重（kg），按磅秤精度取整到 10kg
+      const targetWeightKg = Math.round(parseFloat(String(targetTonnage)) / 10) * 10;
 
       if (!collectionPointId || !startDate || !endDate || !targetTonnage || !factoryId) {
         return NextResponse.json(
@@ -176,10 +177,11 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      // 检查是否已存在相同时间范围的任务
+      // 检查是否已存在相同工厂、相同时间范围的任务
       const existingTask = await ctx.prisma.transferTask.findFirst({
         where: {
           collectionPointId,
+          factoryId,
           startDate: start,
           endDate: end,
         },
@@ -187,7 +189,7 @@ export async function POST(request: NextRequest) {
 
       if (existingTask) {
         return NextResponse.json(
-          { error: '该收集点在此时间范围内已存在转移任务' },
+          { error: '该收集点在此时间范围内已存在发往该工厂的转移任务' },
           { status: 400 }
         );
       }
@@ -238,8 +240,17 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      // 立即执行生成任务
-      const summary = await executeTransferTask(task.id);
+      // 立即执行生成任务；生成失败（如目标重量无法拆成整车）时撤销刚建的任务，不留下失败记录
+      let summary;
+      try {
+        summary = await executeTransferTask(task.id);
+      } catch (error) {
+        await ctx.prisma.transferTask.delete({ where: { id: task.id } });
+        return NextResponse.json(
+          { error: error instanceof Error ? error.message : '生成转移记录失败', inventory },
+          { status: 400 }
+        );
+      }
 
       return NextResponse.json({ task, summary, inventory }, { status: 201 });
     } catch (error) {
