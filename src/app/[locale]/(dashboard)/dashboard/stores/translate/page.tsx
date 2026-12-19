@@ -32,6 +32,7 @@ import {
   isActiveBackgroundJob,
   type BackgroundJobRecord,
 } from '@/components/jobs/BackgroundJobCard';
+import { buildDeduplicatedFullAddress } from '@/lib/address-utils';
 
 const { Title, Text } = Typography;
 
@@ -65,9 +66,7 @@ function storeHasFullTranslation(store: Store, lang: string): boolean {
   const hasVal = (cache: TranslationCache | null) =>
     Boolean(cache?.[lang] && cache[lang]!.trim() !== '');
   if (store.name.trim() && !hasVal(store.nameTranslations)) return false;
-  const fullAddress = [store.province, store.city, store.district, store.address]
-    .filter(Boolean)
-    .join('');
+  const fullAddress = buildDeduplicatedFullAddress(store);
   if (fullAddress.trim() && !hasVal(store.addressTranslations)) return false;
   if (store.legalPerson?.trim() && !hasVal(store.legalPersonTranslations)) return false;
   return true;
@@ -319,9 +318,7 @@ export default function StoreTranslatePage() {
       key: 'address',
       width: 350,
       render: (_, record) => {
-        const fullAddress = [record.province, record.city, record.district, record.address]
-          .filter(Boolean)
-          .join('');
+        const fullAddress = buildDeduplicatedFullAddress(record);
         return (
           <div>
             <div>

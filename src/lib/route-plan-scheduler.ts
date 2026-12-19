@@ -16,6 +16,7 @@
  * - 收集点坐标按批次重新读取，不跨批次缓存
  */
 
+import { buildDeduplicatedFullAddress } from './address-utils';
 import prisma from './db';
 import {
   getLocationService,
@@ -146,9 +147,7 @@ async function getCollectionPointCoords(
   }
 
   // 需要先对收集点进行地理编码
-  const fullAddress = [cp.province, cp.city, cp.district, cp.address]
-    .filter(Boolean)
-    .join('');
+  const fullAddress = buildDeduplicatedFullAddress(cp);
 
   try {
     const geocodeResult = await locationService.geocode(fullAddress);

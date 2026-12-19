@@ -21,6 +21,7 @@ import {
 import { formatCoords, hasCoords, isWithinChina } from './geo-bounds';
 import { MAX_GEOCODE_FAILURES } from './geocode-constants';
 import { pendingGeocodeStoreWhere } from './background-jobs';
+import { buildDeduplicatedFullAddress } from './address-utils';
 import {
   buildStoreFullAddress,
   createAlimtClient,
@@ -175,9 +176,7 @@ async function ensureCollectionPointCoords(
   });
   if (!cp || hasCoords(cp.longitude, cp.latitude)) return false;
 
-  const fullAddress = [cp.province, cp.city, cp.district, cp.address]
-    .filter(Boolean)
-    .join('');
+  const fullAddress = buildDeduplicatedFullAddress(cp);
   if (!fullAddress.trim()) return false;
 
   const res = await locationService.geocode(fullAddress);

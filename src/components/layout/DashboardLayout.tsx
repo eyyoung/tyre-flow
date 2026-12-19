@@ -36,6 +36,8 @@ import {
   CheckOutlined,
   TranslationOutlined,
   BankOutlined,
+  RadarChartOutlined,
+  BookOutlined,
 } from "@ant-design/icons";
 import { useTranslations } from "next-intl";
 import { useRouter, usePathname } from "next/navigation";
@@ -133,11 +135,29 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
       key: "/dashboard/collection-points",
       icon: <EnvironmentOutlined />,
       permission: MENU.COLLECTION_POINTS,
-      label: (
-        <Link href={`/${currentLocale}/dashboard/collection-points`}>
-          {t("menu.collectionPoints")}
-        </Link>
-      ),
+      label: t("menu.collectionPoints"),
+      children: [
+        {
+          key: "/dashboard/collection-points/list",
+          icon: <UnorderedListOutlined />,
+          permission: MENU.COLLECTION_POINTS,
+          label: (
+            <Link href={`/${currentLocale}/dashboard/collection-points`}>
+              {t("menu.collectionPointList")}
+            </Link>
+          ),
+        },
+        {
+          key: "/dashboard/collection-points/coverage",
+          icon: <RadarChartOutlined />,
+          permission: MENU.COLLECTION_POINTS,
+          label: (
+            <Link href={`/${currentLocale}/dashboard/collection-points/coverage`}>
+              {t("menu.collectionPointCoverage")}
+            </Link>
+          ),
+        },
+      ],
     },
     {
       key: "/dashboard/stores",
@@ -283,6 +303,16 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
       ],
     },
     {
+      key: "/dashboard/guide",
+      icon: <BookOutlined />,
+      permission: MENU.STORES_IMPORT,
+      label: (
+        <Link href={`/${currentLocale}/dashboard/guide`}>
+          {t("menu.operationGuide")}
+        </Link>
+      ),
+    },
+    {
       key: "/dashboard/settings",
       icon: <SettingOutlined />,
       permission: MENU.SETTINGS,
@@ -339,6 +369,11 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
   // 获取当前选中的菜单项
   const getSelectedKey = () => {
     const allKeys = getAllMenuKeys();
+
+    // 收集点列表页特殊处理：/dashboard/collection-points 映射到 /dashboard/collection-points/list
+    if (currentPath === "/dashboard/collection-points") {
+      return "/dashboard/collection-points/list";
+    }
 
     // 门店列表页特殊处理：/dashboard/stores 映射到 /dashboard/stores/list
     if (currentPath === "/dashboard/stores") {

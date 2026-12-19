@@ -33,6 +33,7 @@ import {
 import { useTranslations, useLocale } from 'next-intl';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
+import { buildDeduplicatedFullAddress } from '@/lib/address-utils';
 
 const { Title } = Typography;
 
@@ -262,12 +263,7 @@ export default function CollectionPointsPage() {
     setResettingGeocode(true);
     try {
       // 构造完整地址
-      const fullAddress = [
-        editingItem.province,
-        editingItem.city,
-        editingItem.district,
-        editingItem.address,
-      ].filter(Boolean).join('');
+      const fullAddress = buildDeduplicatedFullAddress(editingItem);
 
       // 调用地理编码 API
       const geocodeResponse = await fetch('/api/collection-points/geocode', {

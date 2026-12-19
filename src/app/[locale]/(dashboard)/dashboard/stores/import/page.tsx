@@ -20,6 +20,7 @@ import {
   Select,
   Checkbox,
   Switch,
+  Drawer,
 } from 'antd';
 import {
   FileExcelOutlined,
@@ -29,6 +30,7 @@ import {
   EnvironmentOutlined,
   ClearOutlined,
   TranslationOutlined,
+  BookOutlined,
 } from '@ant-design/icons';
 import { useLocale, useTranslations } from 'next-intl';
 import Link from 'next/link';
@@ -44,6 +46,7 @@ import {
   isActiveBackgroundJob,
   type BackgroundJobRecord,
 } from '@/components/jobs/BackgroundJobCard';
+import { StoreOperationGuide } from '@/components/guide/StoreOperationGuide';
 
 const { Title, Text } = Typography;
 const { Dragger } = Upload;
@@ -75,6 +78,27 @@ interface FileSummary {
   matchedFields: string[];
 }
 
+interface OtherCpConflict {
+  collectionPointId: string;
+  code: string;
+  name: string;
+  count: number;
+  samples: string[];
+}
+
+interface CityConflictItem {
+  city: string;
+  province: string | null;
+  importingCount: number;
+  existingCollectionPoints: Array<{
+    id: string;
+    code: string;
+    name: string;
+    storeCount: number;
+    districts: string[];
+  }>;
+}
+
 interface PreviewResponse {
   previewToken: string;
   summary: {
@@ -85,11 +109,15 @@ interface PreviewResponse {
     filteredByKeyword: number;
     filteredMissingAddress: number;
     dedupInBatch: number;
+    dedupInCurrentCp?: number;
+    dedupInOtherCp?: number;
     dedupInDb: number;
     readyCount: number;
     withCoordsCount: number;
     needGeocodeCount: number;
   };
+  otherCpConflicts?: OtherCpConflict[];
+  cityConflicts?: CityConflictItem[];
   cityCheck: {
     checked: boolean;
     cityCore: string;
@@ -132,6 +160,7 @@ export default function StoreImportPage() {
   const [fileList, setFileList] = useState<UploadFile[]>([]);
   const [enableKeywordFilter, setEnableKeywordFilter] = useState(true);
   const [autoStartJobs, setAutoStartJobs] = useState(true);
+  const [guideDrawerOpen, setGuideDrawerOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [previewData, setPreviewData] = useState<PreviewResponse | null>(null);
   const [importing, setImporting] = useState(false);
@@ -528,10 +557,36 @@ export default function StoreImportPage() {
 
   return (
     <div>
-      <Title level={4} style={{ marginBottom: 24 }}>
-        <ImportOutlined style={{ marginRight: 8 }} />
-        {t('storeImport.title')}
-      </Title>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 12,
+          marginBottom: 24,
+        }}
+      >
+        <Title level={4} style={{ margin: 0 }}>
+          <ImportOutlined style={{ marginRight: 8 }} />
+          {t('storeImport.title')}
+        </Title>
+        <Space wrap>
+          <Link href={`/${locale}/dashboard/collection-points/coverage`}>
+            <Button icon={<EnvironmentOutlined />}>
+              {t('storeImport.openCoverageMapBtn')}
+            </Button>
+          </Link>
+          <Button
+            type="primary"
+            ghost
+            icon={<BookOutlined />}
+            onClick={() => setGuideDrawerOpen(true)}
+          >
+            {t('storeImport.openGuideBtn')}
+          </Button>
+        </Space>
+      </div>
 
       <Card variant="borderless" style={{ marginBottom: 24 }}>
         <Steps
@@ -681,9 +736,24 @@ export default function StoreImportPage() {
                 </Col>
                 <Col xs={12} sm={6} md={4}>
                   <Statistic
-                    title={t('storeImport.dedupInDb')}
-                    value={previewData.summary.dedupInDb}
+                    title={t('storeImport.dedupInCurrentCp')}
+                    value={
+                      previewData.summary.dedupInCurrentCp ??
+                      previewData.summary.dedupInDb
+                    }
                     valueStyle={{ color: '#faad14' }}
+                  />
+                </Col>
+                <Col xs={12} sm={6} md={4}>
+                  <Statistic
+                    title={t('storeImport.dedupInOtherCp')}
+                    value={previewData.summary.dedupInOtherCp ?? 0}
+                    valueStyle={{
+                      color:
+                        (previewData.summary.dedupInOtherCp ?? 0) > 0
+                          ? '#cf1322'
+                          : undefined,
+                    }}
                   />
                 </Col>
                 <Col xs={12} sm={6} md={4}>
@@ -729,6 +799,71 @@ export default function StoreImportPage() {
                 <Text type="success">{previewData.totalReadyCount}</Text>
               </Descriptions.Item>
             </Descriptions>
+
+            {previewData.otherCpConflicts &&
+              previewData.otherCpConflicts.length > 0 && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ marginBottom: 16 }}
+                  message={t('storeImport.otherCpConflictTitle', {
+                    count: previewData.summary.dedupInOtherCp ?? 0,
+                  })}
+                  description={
+                    <ul style={{ margin: 0, paddingLeft: 20 }}>
+                      {previewData.otherCpConflicts.map((c) => (
+                        <li key={c.collectionPointId}>
+                          <Text strong>
+                            {c.code} {c.name}
+                          </Text>
+                          ：{c.count} 条
+                          {c.samples.length > 0
+                            ? `（例如：${c.samples.join('、')}）`
+                            : ''}
+                        </li>
+                      ))}
+                    </ul>
+                  }
+                />
+              )}
+
+            {previewData.cityConflicts && previewData.cityConflicts.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 16 }}
+                message={
+                  <Space wrap>
+                    <span>{t('storeImport.cityConflictTitle')}</span>
+                    <Link href={`/${locale}/dashboard/collection-points/coverage`}>
+                      {t('storeImport.viewCoverageMap')}
+                    </Link>
+                  </Space>
+                }
+                description={
+                  <ul style={{ margin: 0, paddingLeft: 20 }}>
+                    {previewData.cityConflicts.map((cc) => (
+                      <li key={cc.city}>
+                        {t('storeImport.cityConflictItem', {
+                          city: cc.city,
+                          count: cc.importingCount,
+                        })}{' '}
+                        {cc.existingCollectionPoints.map((cp) => (
+                          <Tag key={cp.id} color="volcano">
+                            {cp.code} {cp.name} ({cp.storeCount})
+                            {cp.districts.length > 0
+                              ? ` [${cp.districts.slice(0, 5).join('、')}${
+                                  cp.districts.length > 5 ? '…' : ''
+                                }]`
+                              : ''}
+                          </Tag>
+                        ))}
+                      </li>
+                    ))}
+                  </ul>
+                }
+              />
+            )}
 
             {targetCollectionPoint && liveCityCheck && !liveCityCheck.checked && (
               <Alert
@@ -952,6 +1087,29 @@ export default function StoreImportPage() {
           </div>
         )}
       </Card>
+
+      <Drawer
+        title={t('storeImport.guideDrawerTitle')}
+        open={guideDrawerOpen}
+        onClose={() => setGuideDrawerOpen(false)}
+        width={820}
+        styles={{ body: { paddingTop: 16 } }}
+        extra={
+          <Link
+            href={`/${locale}/dashboard/guide`}
+            onClick={() => setGuideDrawerOpen(false)}
+          >
+            <Button type="link" size="small">
+              {t('storeImport.openFullGuide')}
+            </Button>
+          </Link>
+        }
+      >
+        <StoreOperationGuide
+          mode="drawer"
+          onNavigate={() => setGuideDrawerOpen(false)}
+        />
+      </Drawer>
     </div>
   );
 }

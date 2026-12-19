@@ -3,6 +3,9 @@
  *
  * preview 与 commit 都在 tyre-flow-web 进程内执行，可通过 os.tmpdir() 共享暂存文件；
  * 与 tyre-flow-worker 进程之间仅通过 PostgreSQL 交互。
+ *
+ * 去重策略：全局跨收集点三重去重（信用代码、名称|地址、法人|电话），
+ * 防止不同收集点之间录入重复门店；预览时同步检查目标城市是否已被其他收集点覆盖。
  */
 
 import crypto from 'crypto';
@@ -20,12 +23,12 @@ import {
   parseKeywordList,
 } from './store-import-constants';
 import {
-  cleanupAddressFields,
   extractStoreCandidates,
   parseTabularFile,
   type ParsedStoreCandidate,
 } from './store-import-parser';
 import { checkCityConsistency, rowMentionsCity } from './store-city-check';
+import { resolveStoreRegion } from './china-regions';
 import { enqueueBackgroundJob } from './background-jobs';
 import { hasCoords } from './geo-bounds';
 
@@ -43,6 +46,27 @@ export interface StoreImportCleaningConfig {
   minNameLength: number;
   whitelistKeywords: string[];
   blacklistKeywords: string[];
+}
+
+export interface OtherCpConflict {
+  collectionPointId: string;
+  code: string;
+  name: string;
+  count: number;
+  samples: string[];
+}
+
+export interface CityConflictItem {
+  city: string;
+  province: string | null;
+  importingCount: number;
+  existingCollectionPoints: Array<{
+    id: string;
+    code: string;
+    name: string;
+    storeCount: number;
+    districts: string[];
+  }>;
 }
 
 /** 读取系统配置中的门店清洗参数（未配置时回退默认值） */
@@ -75,11 +99,22 @@ export async function getStoreImportCleaningConfig(): Promise<StoreImportCleanin
   return { minNameLength, whitelistKeywords, blacklistKeywords };
 }
 
-/** 收集点内三重去重（信用代码、名称|地址、法人|电话） */
-async function loadExistingStoreKeys(
-  collectionPointId: string,
+interface ExistingStoreOwner {
+  id: string;
+  code: string;
+  name: string;
+}
+
+interface GlobalExistingStoreKeys {
+  licenseMap: Map<string, ExistingStoreOwner>;
+  nameAddressMap: Map<string, ExistingStoreOwner>;
+  legalPhoneMap: Map<string, ExistingStoreOwner>;
+}
+
+/** 全局跨收集点查重键加载（信用代码、名称|地址、法人|电话） */
+async function loadGlobalExistingStoreKeys(
   candidates: ParsedStoreCandidate[]
-) {
+): Promise<GlobalExistingStoreKeys> {
   const licenses = candidates
     .map((s) => s.businessLicense)
     .filter((v): v is string => Boolean(v));
@@ -98,75 +133,234 @@ async function loadExistingStoreKeys(
     licenses.length > 0
       ? prisma.store.findMany({
           where: {
-            collectionPointId,
             businessLicense: { in: [...new Set(licenses)] },
           },
-          select: { businessLicense: true },
+          select: {
+            businessLicense: true,
+            collectionPoint: { select: { id: true, code: true, name: true } },
+          },
         })
       : Promise.resolve([]),
     nameAddressPairs.length > 0
       ? prisma.store.findMany({
-          where: {
-            collectionPointId,
-            OR: nameAddressPairs,
+          where: { OR: nameAddressPairs },
+          select: {
+            name: true,
+            address: true,
+            collectionPoint: { select: { id: true, code: true, name: true } },
           },
-          select: { name: true, address: true },
         })
       : Promise.resolve([]),
     legalPhonePairs.length > 0
       ? prisma.store.findMany({
-          where: {
-            collectionPointId,
-            OR: legalPhonePairs,
+          where: { OR: legalPhonePairs },
+          select: {
+            legalPerson: true,
+            contactPhone: true,
+            collectionPoint: { select: { id: true, code: true, name: true } },
           },
-          select: { legalPerson: true, contactPhone: true },
         })
       : Promise.resolve([]),
   ]);
 
-  const licenseSet = new Set(
-    existingLicenses.map((s) => s.businessLicense).filter(Boolean) as string[]
-  );
-  const nameAddressSet = new Set(
-    existingStores.map((s) => `${s.name}|${s.address}`)
-  );
-  const legalPhoneSet = new Set(
-    existingLegalPhones
-      .filter((s) => s.legalPerson && s.contactPhone)
-      .map((s) => `${s.legalPerson}|${s.contactPhone}`)
-  );
-
-  return { licenseSet, nameAddressSet, legalPhoneSet };
-}
-
-function deduplicateAgainstDb(
-  cleanedBatch: ParsedStoreCandidate[],
-  dbKeys: Awaited<ReturnType<typeof loadExistingStoreKeys>>
-): { ready: ParsedStoreCandidate[]; dedupInDb: number } {
-  const ready: ParsedStoreCandidate[] = [];
-  let dedupInDb = 0;
-
-  for (const s of cleanedBatch) {
-    if (s.businessLicense && dbKeys.licenseSet.has(s.businessLicense)) {
-      dedupInDb++;
-      continue;
+  const licenseMap = new Map<string, ExistingStoreOwner>();
+  for (const row of existingLicenses) {
+    if (row.businessLicense && !licenseMap.has(row.businessLicense)) {
+      licenseMap.set(row.businessLicense, row.collectionPoint);
     }
-    if (dbKeys.nameAddressSet.has(`${s.name}|${s.address}`)) {
-      dedupInDb++;
-      continue;
-    }
-    if (
-      s.legalPerson &&
-      s.contactPhone &&
-      dbKeys.legalPhoneSet.has(`${s.legalPerson}|${s.contactPhone}`)
-    ) {
-      dedupInDb++;
-      continue;
-    }
-    ready.push(s);
   }
 
-  return { ready, dedupInDb };
+  const nameAddressMap = new Map<string, ExistingStoreOwner>();
+  for (const row of existingStores) {
+    const key = `${row.name}|${row.address}`;
+    if (!nameAddressMap.has(key)) {
+      nameAddressMap.set(key, row.collectionPoint);
+    }
+  }
+
+  const legalPhoneMap = new Map<string, ExistingStoreOwner>();
+  for (const row of existingLegalPhones) {
+    if (row.legalPerson && row.contactPhone) {
+      const key = `${row.legalPerson}|${row.contactPhone}`;
+      if (!legalPhoneMap.has(key)) {
+        legalPhoneMap.set(key, row.collectionPoint);
+      }
+    }
+  }
+
+  return { licenseMap, nameAddressMap, legalPhoneMap };
+}
+
+function deduplicateAgainstGlobalDb(
+  cleanedBatch: ParsedStoreCandidate[],
+  targetCollectionPointId: string,
+  dbKeys: GlobalExistingStoreKeys
+): {
+  ready: ParsedStoreCandidate[];
+  dedupInCurrentCp: number;
+  dedupInOtherCp: number;
+  dedupInDb: number;
+  otherCpConflicts: OtherCpConflict[];
+} {
+  const ready: ParsedStoreCandidate[] = [];
+  let dedupInCurrentCp = 0;
+  let dedupInOtherCp = 0;
+  const conflictMap = new Map<string, OtherCpConflict>();
+
+  for (const s of cleanedBatch) {
+    const owner =
+      (s.businessLicense ? dbKeys.licenseMap.get(s.businessLicense) : undefined) ||
+      dbKeys.nameAddressMap.get(`${s.name}|${s.address}`) ||
+      (s.legalPerson && s.contactPhone
+        ? dbKeys.legalPhoneMap.get(`${s.legalPerson}|${s.contactPhone}`)
+        : undefined);
+
+    if (!owner) {
+      ready.push(s);
+      continue;
+    }
+
+    if (owner.id === targetCollectionPointId) {
+      dedupInCurrentCp++;
+    } else {
+      dedupInOtherCp++;
+      let entry = conflictMap.get(owner.id);
+      if (!entry) {
+        entry = {
+          collectionPointId: owner.id,
+          code: owner.code,
+          name: owner.name,
+          count: 0,
+          samples: [],
+        };
+        conflictMap.set(owner.id, entry);
+      }
+      entry.count++;
+      if (entry.samples.length < 3 && !entry.samples.includes(s.name)) {
+        entry.samples.push(s.name);
+      }
+    }
+  }
+
+  const otherCpConflicts = [...conflictMap.values()].sort(
+    (a, b) => b.count - a.count
+  );
+
+  return {
+    ready,
+    dedupInCurrentCp,
+    dedupInOtherCp,
+    dedupInDb: dedupInCurrentCp + dedupInOtherCp,
+    otherCpConflicts,
+  };
+}
+
+/** 检测待导入城市是否已被其他收集点覆盖（含门店数与区/县明细） */
+async function detectCityConflicts(
+  readyStores: ParsedStoreCandidate[],
+  targetCollectionPointId: string
+): Promise<CityConflictItem[]> {
+  if (readyStores.length === 0) return [];
+
+  const importingCities = new Map<
+    string,
+    { province: string | null; count: number }
+  >();
+  for (const s of readyStores) {
+    const region = resolveStoreRegion(s);
+    if (!region.city) continue;
+    const prev = importingCities.get(region.city);
+    if (prev) {
+      prev.count++;
+      if (!prev.province && region.province) prev.province = region.province;
+    } else {
+      importingCities.set(region.city, {
+        province: region.province,
+        count: 1,
+      });
+    }
+  }
+  if (importingCities.size === 0) return [];
+
+  const otherStores = await prisma.store.findMany({
+    where: {
+      collectionPointId: { not: targetCollectionPointId },
+      isVirtual: false,
+      status: 'ACTIVE',
+    },
+    select: {
+      collectionPointId: true,
+      province: true,
+      city: true,
+      district: true,
+      address: true,
+      collectionPoint: {
+        select: { id: true, code: true, name: true },
+      },
+    },
+  });
+
+  const existingByCity = new Map<
+    string,
+    Map<
+      string,
+      {
+        id: string;
+        code: string;
+        name: string;
+        storeCount: number;
+        districts: Set<string>;
+      }
+    >
+  >();
+
+  for (const st of otherStores) {
+    const region = resolveStoreRegion(st);
+    if (!region.city || !importingCities.has(region.city)) continue;
+
+    let cpMap = existingByCity.get(region.city);
+    if (!cpMap) {
+      cpMap = new Map();
+      existingByCity.set(region.city, cpMap);
+    }
+    let cpEntry = cpMap.get(st.collectionPoint.id);
+    if (!cpEntry) {
+      cpEntry = {
+        id: st.collectionPoint.id,
+        code: st.collectionPoint.code,
+        name: st.collectionPoint.name,
+        storeCount: 0,
+        districts: new Set<string>(),
+      };
+      cpMap.set(st.collectionPoint.id, cpEntry);
+    }
+    cpEntry.storeCount++;
+    if (region.district) {
+      cpEntry.districts.add(region.district);
+    }
+  }
+
+  const conflicts: CityConflictItem[] = [];
+  for (const [city, info] of importingCities.entries()) {
+    const cpMap = existingByCity.get(city);
+    if (!cpMap || cpMap.size === 0) continue;
+    conflicts.push({
+      city,
+      province: info.province,
+      importingCount: info.count,
+      existingCollectionPoints: [...cpMap.values()]
+        .map((c) => ({
+          id: c.id,
+          code: c.code,
+          name: c.name,
+          storeCount: c.storeCount,
+          districts: [...c.districts].sort((a, b) => a.localeCompare(b, 'zh-CN')),
+        }))
+        .sort((a, b) => b.storeCount - a.storeCount),
+    });
+  }
+
+  return conflicts.sort((a, b) => b.importingCount - a.importingCount);
 }
 
 async function cleanupExpiredStagingFiles(): Promise<void> {
@@ -314,12 +508,17 @@ export async function previewStoreImport(params: {
     cleanedBatchStores.push(s);
   }
 
-  // 库内去重与城市校验
-  const dbKeys = await loadExistingStoreKeys(collectionPointId, cleanedBatchStores);
-  const { ready: readyStores, dedupInDb } = deduplicateAgainstDb(
-    cleanedBatchStores,
-    dbKeys
-  );
+  // 全局跨收集点去重与城市占用检查
+  const dbKeys = await loadGlobalExistingStoreKeys(cleanedBatchStores);
+  const {
+    ready: readyStores,
+    dedupInCurrentCp,
+    dedupInOtherCp,
+    dedupInDb,
+    otherCpConflicts,
+  } = deduplicateAgainstGlobalDb(cleanedBatchStores, collectionPointId, dbKeys);
+
+  const cityConflicts = await detectCityConflicts(readyStores, collectionPointId);
 
   const cityCheck = checkCityConsistency(readyStores, cp.city);
   const cityMismatchSamples =
@@ -362,11 +561,15 @@ export async function previewStoreImport(params: {
       filteredByKeyword,
       filteredMissingAddress,
       dedupInBatch,
+      dedupInCurrentCp,
+      dedupInOtherCp,
       dedupInDb,
       readyCount: readyStores.length,
       withCoordsCount,
       needGeocodeCount,
     },
+    otherCpConflicts,
+    cityConflicts,
     cityCheck,
     cityMismatchSamples,
     configUsed: {
@@ -434,13 +637,16 @@ export async function commitStoreImport(params: {
     throw new Error('Collection point not found');
   }
 
-  // 针对最终目标收集点重新做 DB 去重与城市一致性校验
-  const dbKeys = await loadExistingStoreKeys(
-    collectionPointId,
-    payload.cleanedBatchStores
-  );
-  const { ready: readyStores, dedupInDb } = deduplicateAgainstDb(
+  // 针对最终目标收集点重新做全局跨收集点去重与城市一致性校验
+  const dbKeys = await loadGlobalExistingStoreKeys(payload.cleanedBatchStores);
+  const {
+    ready: readyStores,
+    dedupInCurrentCp,
+    dedupInOtherCp,
+    dedupInDb,
+  } = deduplicateAgainstGlobalDb(
     payload.cleanedBatchStores,
+    collectionPointId,
     dbKeys
   );
 
@@ -454,17 +660,18 @@ export async function commitStoreImport(params: {
     };
   }
 
-  const storesToCreate = readyStores.map((rawStore, idx) => {
-    const s = cleanupAddressFields(rawStore);
+  const storesToCreate = readyStores.map((s, idx) => {
+    // 保留并补全规范的省市区字段；拼接完整地址统一由 buildDeduplicatedFullAddress 防重
+    const region = resolveStoreRegion(s);
     return {
       code: generateStoreCode(cp.code, idx),
       name: s.name,
       businessLicense: s.businessLicense || null,
       legalPerson: s.legalPerson || null,
       address: s.address,
-      province: s.province || null,
-      city: s.city || null,
-      district: s.district || null,
+      province: region.province,
+      city: region.city,
+      district: region.district,
       longitude: s.longitude,
       latitude: s.latitude,
       contactPhone: s.contactPhone || null,
@@ -536,6 +743,8 @@ export async function commitStoreImport(params: {
     blockedByCity: false as const,
     success,
     skipped,
+    dedupInCurrentCp,
+    dedupInOtherCp,
     failed,
     errors,
     jobs: {

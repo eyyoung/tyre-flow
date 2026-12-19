@@ -31,6 +31,7 @@ import {
 import { useTranslations } from 'next-intl';
 import { isRoutePlanExhausted } from '@/lib/route-plan-constants';
 import { isGeocodeExhausted } from '@/lib/geocode-constants';
+import { buildDeduplicatedFullAddress } from '@/lib/address-utils';
 import {
   BackgroundJobCard,
   isActiveBackgroundJob,
@@ -317,13 +318,7 @@ export default function StoreCleanupPage() {
       key: 'fullAddress',
       width: 280,
       ellipsis: true,
-      render: (_, record) => (
-        <span>
-          {[record.province, record.city, record.district, record.address]
-            .filter(Boolean)
-            .join('')}
-        </span>
-      ),
+      render: (_, record) => <span>{buildDeduplicatedFullAddress(record)}</span>,
     },
     {
       title: t('storeCleanup.coordinates'),

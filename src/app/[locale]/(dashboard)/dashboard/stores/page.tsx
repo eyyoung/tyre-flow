@@ -41,6 +41,7 @@ import { useTranslations, useLocale } from 'next-intl';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import { useCollectionPoint } from '@/contexts/CollectionPointContext';
+import { buildDeduplicatedFullAddress } from '@/lib/address-utils';
 import { LOCALE_NAMES } from '@/lib/translations';
 import { useAuth } from '@/contexts/AuthContext';
 import { STORE } from '@/lib/permissions';
@@ -373,12 +374,7 @@ export default function StoresPage() {
     setResettingGeocode(true);
     try {
       // 构造完整地址
-      const fullAddress = [
-        editingItem.province,
-        editingItem.city,
-        editingItem.district,
-        editingItem.address,
-      ].filter(Boolean).join('');
+      const fullAddress = buildDeduplicatedFullAddress(editingItem);
 
       // 1. 调用地理编码 API
       const geocodeResponse = await fetch('/api/stores/geocode', {

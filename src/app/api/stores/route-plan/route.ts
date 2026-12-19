@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { buildDeduplicatedFullAddress } from '@/lib/address-utils';
 import { withMiddlewares, adminMiddlewares } from '@/lib/middleware';
 import { getLocationService, getApiKeyErrorMessage, getQPSDelay } from '@/lib/location-service';
 import { isWithinChina, isPlausibleCoords, formatCoords } from '@/lib/geo-bounds';
@@ -70,12 +71,7 @@ export async function POST(request: NextRequest) {
       // 如果收集点没有坐标，先进行地理编码
       if (!destLng || !destLat) {
         // 需要先对收集点进行地理编码
-        const fullAddress = [
-          collectionPoint.province,
-          collectionPoint.city,
-          collectionPoint.district,
-          collectionPoint.address,
-        ].filter(Boolean).join('');
+        const fullAddress = buildDeduplicatedFullAddress(collectionPoint);
         
         const geocodeResult = await locationService.geocode(fullAddress);
 

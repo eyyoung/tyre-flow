@@ -12,6 +12,7 @@ import * as $OpenApi from '@alicloud/openapi-client';
 import * as $Util from '@alicloud/tea-util';
 import Credential, { Config } from '@alicloud/credentials';
 import { Prisma } from '@prisma/client';
+import { buildDeduplicatedFullAddress } from './address-utils';
 import prisma from './db';
 
 export type TranslationMap = Record<string, string>;
@@ -96,9 +97,7 @@ export function buildStoreFullAddress(store: {
   district: string | null;
   address: string;
 }): string {
-  return [store.province, store.city, store.district, store.address]
-    .filter(Boolean)
-    .join('');
+  return buildDeduplicatedFullAddress(store);
 }
 
 /** 门店是否缺失目标语言翻译（name、fullAddress，以及有值时的 legalPerson） */

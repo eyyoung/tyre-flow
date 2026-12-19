@@ -7,12 +7,12 @@ import {
   isTireRelatedName,
 } from '@/lib/store-import-constants';
 import {
-  cleanupAddressFields,
   mergePhones,
   normalizeCellValue,
   parseCoordinate,
   parseEstimatedTime,
 } from '@/lib/store-import-parser';
+import { resolveStoreRegion } from '@/lib/china-regions';
 import { getStoreImportCleaningConfig } from '@/lib/store-import-service';
 
 interface ImportStoreOld {
@@ -223,14 +223,13 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      // 收集点内三重去重
+      // 全局跨收集点三重去重
       const licenses = stores
         .filter((s) => s.businessLicense)
         .map((s) => s.businessLicense!);
       const existingLicenses = licenses.length
         ? await ctx.prisma.store.findMany({
             where: {
-              collectionPointId,
               businessLicense: { in: licenses },
             },
             select: { businessLicense: true },
@@ -244,7 +243,6 @@ export async function POST(request: NextRequest) {
 
       const existingStores = await ctx.prisma.store.findMany({
         where: {
-          collectionPointId,
           OR: stores.map((s) => ({
             name: s.name,
             address: s.address,
@@ -264,7 +262,6 @@ export async function POST(request: NextRequest) {
       const existingLegalPersonPhones = legalPhoneCandidates.length
         ? await ctx.prisma.store.findMany({
             where: {
-              collectionPointId,
               OR: legalPhoneCandidates.map((s) => ({
                 legalPerson: s.legalPerson!,
                 contactPhone: s.contactPhone!,
@@ -350,20 +347,20 @@ export async function POST(request: NextRequest) {
           existingLegalPersonPhoneSet.add(legalPersonPhoneKey);
         }
 
-        const cleaned = cleanupAddressFields(rawStore);
+        const region = resolveStoreRegion(rawStore);
         storesToCreate.push({
           code: generateStoreCode(collectionPoint.code, storesToCreate.length),
-          name: cleaned.name,
-          businessLicense: cleaned.businessLicense || null,
-          legalPerson: cleaned.legalPerson || null,
-          address: cleaned.address,
-          province: cleaned.province || null,
-          city: cleaned.city || null,
-          district: cleaned.district || null,
-          longitude: cleaned.longitude,
-          latitude: cleaned.latitude,
-          contactPhone: cleaned.contactPhone || null,
-          estimatedTravelMinutes: cleaned.estimatedTravelMinutes ?? 0,
+          name: rawStore.name,
+          businessLicense: rawStore.businessLicense || null,
+          legalPerson: rawStore.legalPerson || null,
+          address: rawStore.address,
+          province: region.province,
+          city: region.city,
+          district: region.district,
+          longitude: rawStore.longitude,
+          latitude: rawStore.latitude,
+          contactPhone: rawStore.contactPhone || null,
+          estimatedTravelMinutes: rawStore.estimatedTravelMinutes ?? 0,
           status: 'ACTIVE',
           collectionPointId,
           isVirtual: false,
