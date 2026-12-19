@@ -90,6 +90,7 @@ export default function CollectionPointsPage() {
   
   // 翻译编辑相关状态
   const [translationLang, setTranslationLang] = useState<string>('en');
+  const [translatingId, setTranslatingId] = useState<string | null>(null);
   
   // 支持的翻译语言列表
   const translationLanguages = [
@@ -308,6 +309,66 @@ export default function CollectionPointsPage() {
     }
   };
 
+  // 一键翻译收集点字段
+  const handleAutoTranslate = async (
+    id: string,
+    targetLanguage: string,
+    force = false,
+    syncModalForm = false
+  ) => {
+    setTranslatingId(id);
+    try {
+      const response = await fetch(`/api/collection-points/${id}/translate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetLanguage, force }),
+      });
+      const result = await response.json();
+
+      if (!response.ok) {
+        message.error(result.message || t('collectionPoints.autoTranslateFailed'));
+        return;
+      }
+
+      const translatedCount = Array.isArray(result.translatedFields)
+        ? result.translatedFields.length
+        : 0;
+      const errors = Array.isArray(result.errors) ? result.errors : [];
+
+      if (errors.length > 0) {
+        message.warning(
+          t('collectionPoints.autoTranslatePartial', {
+            count: translatedCount,
+            error: errors.join('; '),
+          })
+        );
+      } else if (translatedCount === 0) {
+        message.info(t('collectionPoints.autoTranslateNoChange'));
+      } else {
+        message.success(
+          t('collectionPoints.autoTranslateSuccess', { count: translatedCount })
+        );
+      }
+
+      if (syncModalForm && result.data) {
+        const updated = result.data as CollectionPoint;
+        setEditingItem((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev));
+        form.setFieldsValue({
+          nameTranslations: updated.nameTranslations || {},
+          companyNameTranslations: updated.companyNameTranslations || {},
+          addressTranslations: updated.addressTranslations || {},
+          cityTranslations: updated.cityTranslations || {},
+        });
+      }
+
+      fetchData();
+    } catch {
+      message.error(t('collectionPoints.autoTranslateFailed'));
+    } finally {
+      setTranslatingId(null);
+    }
+  };
+
   const columns: ColumnsType<CollectionPoint> = [
     {
       title: t('collectionPoints.code'),
@@ -386,10 +447,18 @@ export default function CollectionPointsPage() {
     {
       title: t('common.actions'),
       key: 'actions',
-      width: 120,
+      width: 170,
       fixed: 'right',
       render: (_, record) => (
         <Space size="small">
+          <Button
+            type="link"
+            size="small"
+            icon={<TranslationOutlined />}
+            loading={translatingId === record.id}
+            title={t('collectionPoints.autoTranslateEn')}
+            onClick={() => handleAutoTranslate(record.id, 'en', false, false)}
+          />
           <Button
             type="link"
             size="small"
@@ -658,14 +727,27 @@ export default function CollectionPointsPage() {
                 ),
                 children: (
                   <div style={{ paddingTop: 8 }}>
-                    <Form.Item label={t('common.language')} style={{ marginBottom: 16 }}>
-                      <Select
-                        value={translationLang}
-                        onChange={setTranslationLang}
-                        style={{ width: 150 }}
-                        options={translationLanguages}
-                      />
-                    </Form.Item>
+                    <Space style={{ marginBottom: 16 }} wrap>
+                      <Form.Item label={t('common.language')} style={{ marginBottom: 0 }}>
+                        <Select
+                          value={translationLang}
+                          onChange={setTranslationLang}
+                          style={{ width: 150 }}
+                          options={translationLanguages}
+                        />
+                      </Form.Item>
+                      {editingItem && (
+                        <Button
+                          icon={<TranslationOutlined />}
+                          loading={translatingId === editingItem.id}
+                          onClick={() =>
+                            handleAutoTranslate(editingItem.id, translationLang, true, true)
+                          }
+                        >
+                          {t('collectionPoints.autoTranslateCurrent')}
+                        </Button>
+                      )}
+                    </Space>
                     <Form.Item
                       label={t('collectionPoints.name')}
                       style={{ marginBottom: 12 }}

@@ -4,6 +4,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import {
   Card,
   Form,
+  Input,
   InputNumber,
   Button,
   Typography,
@@ -52,6 +53,11 @@ interface CollectionPoint {
 
 // 以 true/false 存储的布尔配置，表单里用开关而不是数字输入
 const BOOLEAN_CONFIG_KEYS = new Set(['route_plan_scheduler_enabled']);
+// 以字符串文本存储的配置，不能用 parseFloat 解析
+const TEXT_CONFIG_KEYS = new Set([
+  'store_import_whitelist_keywords',
+  'store_import_blacklist_keywords',
+]);
 
 export default function SettingsPage() {
   const t = useTranslations();
@@ -76,11 +82,15 @@ export default function SettingsPage() {
       const result = await response.json();
 
       if (response.ok) {
-        const formValues: Record<string, number | boolean> = {};
+        const formValues: Record<string, number | boolean | string> = {};
         for (const [key, config] of Object.entries(result.data as ConfigData)) {
-          formValues[key] = BOOLEAN_CONFIG_KEYS.has(key)
-            ? config.value === 'true'
-            : parseFloat(config.value);
+          if (BOOLEAN_CONFIG_KEYS.has(key)) {
+            formValues[key] = config.value === 'true';
+          } else if (TEXT_CONFIG_KEYS.has(key)) {
+            formValues[key] = config.value;
+          } else {
+            formValues[key] = parseFloat(config.value);
+          }
         }
         form.setFieldsValue(formValues);
       } else {
@@ -488,6 +498,53 @@ export default function SettingsPage() {
               }
             >
               <Switch />
+            </Form.Item>
+          </Card>
+
+          {/* 门店导入清洗规则 */}
+          <Card
+            title={
+              <Space>
+                <span>🧹</span>
+                <span>{t('settings.storeImportCleaning')}</span>
+              </Space>
+            }
+            variant="borderless"
+            style={{ marginBottom: 24 }}
+          >
+            <Form.Item
+              name="store_import_min_name_length"
+              label={t('settings.storeImportMinNameLength')}
+              rules={[{ required: true }]}
+              extra={
+                <Text type="secondary">
+                  {t('settings.storeImportMinNameLengthDesc')}
+                </Text>
+              }
+            >
+              <InputNumber min={1} max={50} step={1} style={{ width: 200 }} />
+            </Form.Item>
+            <Form.Item
+              name="store_import_whitelist_keywords"
+              label={t('settings.storeImportWhitelistKeywords')}
+              extra={
+                <Text type="secondary">
+                  {t('settings.storeImportWhitelistKeywordsDesc')}
+                </Text>
+              }
+            >
+              <Input.TextArea rows={3} />
+            </Form.Item>
+            <Form.Item
+              name="store_import_blacklist_keywords"
+              label={t('settings.storeImportBlacklistKeywords')}
+              extra={
+                <Text type="secondary">
+                  {t('settings.storeImportBlacklistKeywordsDesc')}
+                </Text>
+              }
+            >
+              <Input.TextArea rows={2} />
             </Form.Item>
           </Card>
 

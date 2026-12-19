@@ -185,7 +185,9 @@ ssh root@HOST 'set -a; . /opt/tyre-flow/shared/.env; psql "$DATABASE_URL" -c "se
 | ISCC_EXPORT_DIR | ISCC 导出文件目录 | /opt/tyre-flow/shared/data/iscc-exports |
 | ISCC_EXPORT_BATCH_SIZE | ISCC Worker 每批处理的门店数（10-100） | 50 |
 
-ISCC 批量导出会创建数据库任务，由独立的 `tyre-flow-worker` 进程分批生成、合并和打包。用户可以关闭页面，之后重新打开导出窗口查看进度或下载；进行中的任务可以在窗口里停止（worker 在两份文档之间检查停止标记，已生成的临时文件会被清理）；完成文件默认保留 7 天。
+ISCC 批量导出以及门店地理编码、门店/司机翻译都会创建数据库任务（`iscc_export_jobs` / `background_jobs`），由独立的 `tyre-flow-worker` 进程分批或顺序执行。地理编码和翻译各自拥有独立轮询循环，互不阻塞；当有地理编码任务运行时，`tyre-flow-web` 中的路径规划调度器会自动避让以避免超出腾讯/高德 LBS 的 QPS 限制，任务完成后自动恢复接手。用户可以关闭页面，之后重新打开对应页面查看进度、停止或重试；ISCC 完成文件默认保留 7 天。
+
+本地开发如需单进程联调后台地理编码/翻译任务，可在 `.env` 中设置 `ENABLE_INLINE_BACKGROUND_WORKERS=true`。
 
 ### ISCC 自我声明模板
 

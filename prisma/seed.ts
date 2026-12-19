@@ -36,6 +36,9 @@ async function main() {
     { key: 'collection_interval_max', value: '15', description: '门店收集最大间隔天数', category: 'ledger' },
     { key: 'cold_store_ratio', value: '0.1', description: '冷门门店比例（0-1）', category: 'ledger' },
     { key: 'route_plan_scheduler_enabled', value: 'true', description: '自动路径规划调度器开关（true/false）', category: 'route_plan' },
+    { key: 'store_import_min_name_length', value: '6', description: '门店导入名称最小长度', category: 'store_import' },
+    { key: 'store_import_whitelist_keywords', value: '轮胎,补胎,汽车,汽修,汽车修理,汽车服务,汽车配件,汽配,汽贸,车胎,换胎,修车,洗车,胎', description: '门店导入名称白名单关键词（逗号分隔）', category: 'store_import' },
+    { key: 'store_import_blacklist_keywords', value: '汽车租赁,汽车金融,汽车保险,车行', description: '门店导入名称黑名单关键词（逗号分隔）', category: 'store_import' },
   ];
 
   for (const config of defaultConfigs) {

@@ -96,6 +96,21 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
       if (contactPhone !== undefined)
         updateData.contactPhone = contactPhone || null;
 
+      // 地址任意字段发生变化时，清零地理编码失败计数和原因，允许重新进入队列
+      const nextAddress = address !== undefined ? address : existing.address;
+      const nextProvince = province !== undefined ? (province || null) : existing.province;
+      const nextCity = city !== undefined ? (city || null) : existing.city;
+      const nextDistrict = district !== undefined ? (district || null) : existing.district;
+      if (
+        nextAddress !== existing.address ||
+        nextProvince !== existing.province ||
+        nextCity !== existing.city ||
+        nextDistrict !== existing.district
+      ) {
+        updateData.geocodeFailCount = 0;
+        updateData.geocodeLastError = null;
+      }
+
       // 状态变更处理
       if (status !== undefined && status !== existing.status) {
         updateData.status = status;

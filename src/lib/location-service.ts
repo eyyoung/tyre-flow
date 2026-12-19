@@ -10,20 +10,31 @@ import prisma from "./db";
 
 // ==================== 接口定义 ====================
 
+/**
+ * 地理编码失败类型
+ * - NOT_FOUND：地址无法解析或查询无结果（重试也不会成功，计入失败次数）
+ * - RATE_LIMIT：接口触发 QPS/并发限流（自动退避重试）
+ * - API_ERROR：接口返回错误（配额用尽、key 无效等，属临时/环境问题）
+ * - NETWORK：请求异常（网络、超时、响应格式）
+ */
+export type GeocodeErrorType = "NOT_FOUND" | "RATE_LIMIT" | "API_ERROR" | "NETWORK";
+
 export interface GeocodeResult {
   success: boolean;
   longitude?: number;
   latitude?: number;
   error?: string;
+  errorType?: GeocodeErrorType;
 }
 
 /**
  * 路径规划失败类型
  * - NO_ROUTE：服务端明确返回无可行路线（坐标本身可能有问题，重试也不会成功）
- * - API_ERROR：接口返回错误（QPS 超限、配额用尽、key 无效等，属临时/环境问题）
+ * - RATE_LIMIT：接口触发 QPS/并发限流（自动退避重试）
+ * - API_ERROR：接口返回错误（配额用尽、key 无效等，属临时/环境问题）
  * - NETWORK：请求异常（网络、超时、响应格式）
  */
-export type RoutePlanErrorType = "NO_ROUTE" | "API_ERROR" | "NETWORK";
+export type RoutePlanErrorType = "NO_ROUTE" | "RATE_LIMIT" | "API_ERROR" | "NETWORK";
 
 export interface RoutePlanResult {
   success: boolean;
@@ -149,11 +160,32 @@ class TencentLBSProvider implements LocationServiceProvider {
       const data: TencentGeocodeResponse = await response.json();
 
       if (data.status !== 0) {
-        return { success: false, error: `腾讯API错误: ${data.message}` };
+        const msg = data.message || "";
+        const isRateLimit =
+          data.status === 120 ||
+          msg.includes("每秒请求量") ||
+          msg.includes("并发量") ||
+          /qps/i.test(msg);
+        const isNotFound =
+          !isRateLimit &&
+          (data.status === 347 ||
+            data.status === 348 ||
+            msg.includes("未找到") ||
+            msg.includes("查询无结果") ||
+            msg.includes("地址"));
+        return {
+          success: false,
+          error: `腾讯API错误: ${msg}`,
+          errorType: isRateLimit ? "RATE_LIMIT" : isNotFound ? "NOT_FOUND" : "API_ERROR",
+        };
       }
 
       if (!data.result || !data.result.location) {
-        return { success: false, error: "未找到匹配的地址" };
+        return {
+          success: false,
+          error: "未找到匹配的地址",
+          errorType: "NOT_FOUND",
+        };
       }
 
       const { lat, lng } = data.result.location;
@@ -172,6 +204,7 @@ class TencentLBSProvider implements LocationServiceProvider {
         error: `请求失败: ${
           error instanceof Error ? error.message : "Unknown error"
         }`,
+        errorType: "NETWORK",
       };
     }
   }
@@ -210,10 +243,16 @@ class TencentLBSProvider implements LocationServiceProvider {
       const data: TencentDirectionResponse = await response.json();
 
       if (data.status !== 0) {
+        const msg = data.message || "";
+        const isRateLimit =
+          data.status === 120 ||
+          msg.includes("每秒请求量") ||
+          msg.includes("并发量") ||
+          /qps/i.test(msg);
         return {
           success: false,
-          error: `腾讯API错误: ${data.message}`,
-          errorType: "API_ERROR",
+          error: `腾讯API错误: ${msg}`,
+          errorType: isRateLimit ? "RATE_LIMIT" : "API_ERROR",
         };
       }
 
@@ -297,22 +336,40 @@ class AmapProvider implements LocationServiceProvider {
       const data: AmapGeocodeResponse = await response.json();
 
       if (data.status !== "1") {
-        return { success: false, error: `高德API错误: ${data.info}` };
+        const info = data.info || "";
+        const isRateLimit = data.infocode === "10021" || /qps/i.test(info);
+        return {
+          success: false,
+          error: `高德API错误: ${info}`,
+          errorType: isRateLimit ? "RATE_LIMIT" : "API_ERROR",
+        };
       }
 
       if (!data.geocodes || data.geocodes.length === 0) {
-        return { success: false, error: "未找到匹配的地址" };
+        return {
+          success: false,
+          error: "未找到匹配的地址",
+          errorType: "NOT_FOUND",
+        };
       }
 
       const location = data.geocodes[0].location;
       if (!location) {
-        return { success: false, error: "地址解析结果无坐标" };
+        return {
+          success: false,
+          error: "地址解析结果无坐标",
+          errorType: "NOT_FOUND",
+        };
       }
 
       const [lng, lat] = location.split(",").map(Number);
 
       if (isNaN(lng) || isNaN(lat)) {
-        return { success: false, error: "坐标格式无效" };
+        return {
+          success: false,
+          error: "坐标格式无效",
+          errorType: "NOT_FOUND",
+        };
       }
 
       return { success: true, longitude: lng, latitude: lat };
@@ -322,6 +379,7 @@ class AmapProvider implements LocationServiceProvider {
         error: `请求失败: ${
           error instanceof Error ? error.message : "Unknown error"
         }`,
+        errorType: "NETWORK",
       };
     }
   }
@@ -345,10 +403,12 @@ class AmapProvider implements LocationServiceProvider {
       const data: AmapDirectionResponse = await response.json();
 
       if (data.status !== "1") {
+        const info = data.info || "";
+        const isRateLimit = data.infocode === "10021" || /qps/i.test(info);
         return {
           success: false,
-          error: `高德API错误: ${data.info}`,
-          errorType: "API_ERROR",
+          error: `高德API错误: ${info}`,
+          errorType: isRateLimit ? "RATE_LIMIT" : "API_ERROR",
         };
       }
 
@@ -479,13 +539,20 @@ export function getApiKeyErrorMessage(): string {
 
 /**
  * QPS延迟时间（毫秒）
- * 腾讯个人开发者 5QPS，高德免费 3QPS
- * 保守设置约 2QPS
+ * 优先读取环境变量 LBS_QPS_DELAY_MS（正整数且 >= 100）。
+ * 默认取保守值：腾讯地址解析实测常受 ~1 QPS 限制，设为 1100ms；高德免费 3QPS，设为 600ms。
  */
 export function getQPSDelay(): number {
+  const overrideRaw = process.env.LBS_QPS_DELAY_MS;
+  if (overrideRaw) {
+    const parsed = parseInt(overrideRaw, 10);
+    if (Number.isFinite(parsed) && parsed >= 100) {
+      return parsed;
+    }
+  }
   const providerType = getLBSProviderType();
   if (providerType === "tencent") {
-    return 300; // 腾讯 5QPS，设置 ~3QPS
+    return 1100;
   }
-  return 500; // 高德 3QPS，设置 ~2QPS
+  return 600;
 }

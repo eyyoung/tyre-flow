@@ -47,10 +47,18 @@ export async function POST(request: NextRequest) {
 
         if (result.success && result.longitude && result.latitude) {
           if (!isWithinChina(result.longitude, result.latitude)) {
+            const error = `地理编码结果 ${formatCoords(result.longitude, result.latitude)} 不在中国范围内，未写入`;
+            await ctx.prisma.store.update({
+              where: { id: store.id },
+              data: {
+                geocodeFailCount: { increment: 1 },
+                geocodeLastError: error,
+              },
+            });
             results.push({
               storeId: store.id,
               success: false,
-              error: `地理编码结果 ${formatCoords(result.longitude, result.latitude)} 不在中国范围内，未写入`,
+              error,
             });
           } else {
             // 坐标变化后旧的预估行程和失败记录都作废，交给调度器重新规划
@@ -62,11 +70,23 @@ export async function POST(request: NextRequest) {
                 estimatedTravelMinutes: 0,
                 routePlanFailCount: 0,
                 routePlanLastError: null,
+                geocodeFailCount: 0,
+                geocodeLastError: null,
               },
             });
             results.push({ storeId: store.id, ...result });
           }
         } else {
+          const error = result.error || '地址无法转换为坐标';
+          await ctx.prisma.store.update({
+            where: { id: store.id },
+            data: {
+              geocodeLastError: error,
+              ...(result.errorType === 'NOT_FOUND'
+                ? { geocodeFailCount: { increment: 1 } }
+                : {}),
+            },
+          });
           results.push({ storeId: store.id, ...result });
         }
 

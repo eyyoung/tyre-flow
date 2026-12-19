@@ -71,6 +71,22 @@ export async function isSchedulerEnabledByConfig(): Promise<boolean> {
   }
 }
 
+/** 检查当前是否存在运行中的后台地理编码任务（两者共用 LBS Key，需让出 QPS） */
+export async function hasActiveGeocodeJob(): Promise<boolean> {
+  try {
+    const count = await prisma.backgroundJob.count({
+      where: {
+        type: 'STORE_GEOCODE',
+        status: 'PROCESSING',
+      },
+    });
+    return count > 0;
+  } catch (error) {
+    console.error(`${LOG} Failed to check active geocode job:`, error);
+    return false;
+  }
+}
+
 /** 待自动规划门店的查询条件（与状态接口共用） */
 export function pendingStoreWhere() {
   return {
@@ -101,7 +117,11 @@ type PendingStore = {
   latitude: number | null;
   collectionPointId: string;
 };
-type CpCoordsResult = { coords: Coords; reason?: undefined } | { coords: null; reason: string };
+type CpCoordsResult =
+  | { coords: Coords; geocoded?: boolean; reason?: undefined }
+  | { coords: null; geocoded?: boolean; reason: string };
+
+const ROUTE_PLAN_RETRY_DELAYS_MS = [1500, 3000] as const;
 
 // 获取收集点坐标：已有坐标则校验范围；没有则按地址地理编码并写回
 async function getCollectionPointCoords(
@@ -147,16 +167,18 @@ async function getCollectionPointCoords(
         data: { longitude, latitude },
       });
       console.log(`${LOG} Collection point ${cp.code} geocoded to ${formatCoords(longitude, latitude)}`);
-      return { coords: { longitude, latitude } };
+      return { coords: { longitude, latitude }, geocoded: true };
     }
 
     return {
       coords: null,
+      geocoded: true,
       reason: `收集点 ${cp.code} 地理编码失败: ${geocodeResult.error || '未知错误'}`,
     };
   } catch (error) {
     return {
       coords: null,
+      geocoded: true,
       reason: `收集点 ${cp.code} 地理编码异常: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
@@ -206,6 +228,12 @@ async function runFullRoutePlanTask() {
         break;
       }
 
+      // 后台地理编码活跃时让出共享 LBS 配额，下一分钟自动衔接
+      if (await hasActiveGeocodeJob()) {
+        stopReason = '后台地理编码任务运行中，本轮暂停让出 LBS 配额';
+        break;
+      }
+
       const batch: PendingStore[] = await prisma.store.findMany({
         where: {
           ...pendingStoreWhere(),
@@ -243,6 +271,9 @@ async function runFullRoutePlanTask() {
         if (!cpResult) {
           cpResult = await getCollectionPointCoords(cpId, locationService);
           cpCoords.set(cpId, cpResult);
+          if (cpResult.geocoded) {
+            await sleep(qpsDelay);
+          }
         }
 
         if (!cpResult.coords) {
@@ -264,12 +295,40 @@ async function runFullRoutePlanTask() {
           continue;
         }
 
-        const result = await locationService.planRoute(
+        let result = await locationService.planRoute(
           storeLng,
           storeLat,
           cpResult.coords.longitude,
           cpResult.coords.latitude
         );
+        for (let attempt = 0; attempt < ROUTE_PLAN_RETRY_DELAYS_MS.length; attempt++) {
+          if (
+            result.success ||
+            (result.errorType !== 'RATE_LIMIT' && result.errorType !== 'NETWORK')
+          ) {
+            break;
+          }
+          const waitMs = ROUTE_PLAN_RETRY_DELAYS_MS[attempt];
+          console.warn(
+            `${LOG} Store ${store.code} transient error (${result.errorType}), retry ${attempt + 1}/${ROUTE_PLAN_RETRY_DELAYS_MS.length} after ${waitMs}ms: ${result.error}`
+          );
+          await sleep(waitMs);
+          if (!(await isSchedulerEnabledByConfig())) {
+            stopReason = '调度器已被系统配置关闭';
+            break;
+          }
+          if (await hasActiveGeocodeJob()) {
+            stopReason = '后台地理编码任务运行中，本轮暂停让出 LBS 配额';
+            break;
+          }
+          result = await locationService.planRoute(
+            storeLng,
+            storeLat,
+            cpResult.coords.longitude,
+            cpResult.coords.latitude
+          );
+        }
+        if (stopReason) break;
         totalProcessed++;
 
         if (result.success && result.duration) {
@@ -331,6 +390,11 @@ async function checkAndTriggerTask() {
 
   try {
     if (!(await isSchedulerEnabledByConfig())) {
+      return;
+    }
+
+    if (await hasActiveGeocodeJob()) {
+      console.log(`${LOG} Active geocode job detected, deferring route plan to share LBS QPS`);
       return;
     }
 
@@ -399,10 +463,11 @@ export function isRoutePlanTaskRunning(): boolean {
  */
 export async function getRoutePlanSchedulerStatus() {
   const enabledByEnv = isSchedulerEnabledByEnv();
-  const [enabledByConfig, pendingCount, exhaustedCount] = await Promise.all([
+  const [enabledByConfig, pendingCount, exhaustedCount, pausedByGeocode] = await Promise.all([
     isSchedulerEnabledByConfig(),
     prisma.store.count({ where: pendingStoreWhere() }),
     prisma.store.count({ where: exhaustedStoreWhere() }),
+    hasActiveGeocodeJob(),
   ]);
 
   return {
@@ -410,6 +475,7 @@ export async function getRoutePlanSchedulerStatus() {
     enabledByEnv,
     enabledByConfig,
     running: isTaskRunning,
+    pausedByGeocode,
     pendingCount,
     exhaustedCount,
     maxFailures: MAX_ROUTE_PLAN_FAILURES,

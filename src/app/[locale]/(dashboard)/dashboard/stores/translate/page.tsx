@@ -11,7 +11,6 @@ import {
   Alert,
   Tag,
   App,
-  Progress,
   Popconfirm,
   Row,
   Col,
@@ -22,13 +21,17 @@ import {
 import {
   TranslationOutlined,
   CheckCircleOutlined,
-  CloseCircleOutlined,
   SyncOutlined,
   DeleteOutlined,
   ReloadOutlined,
 } from '@ant-design/icons';
 import { useTranslations } from 'next-intl';
 import type { ColumnsType } from 'antd/es/table';
+import {
+  BackgroundJobCard,
+  isActiveBackgroundJob,
+  type BackgroundJobRecord,
+} from '@/components/jobs/BackgroundJobCard';
 
 const { Title, Text } = Typography;
 
@@ -55,34 +58,35 @@ interface Store {
   province: string | null;
   city: string | null;
   district: string | null;
-  translateStatus?: 'pending' | 'translated' | 'failed';
-  translateError?: string;
+  translateStatus?: 'pending' | 'translated';
 }
 
-interface TranslateResult {
-  storeId: string;
-  success: boolean;
-  nameTranslation?: string;
-  addressTranslation?: string;
-  legalPersonTranslation?: string;
-  error?: string;
+function storeHasFullTranslation(store: Store, lang: string): boolean {
+  const hasVal = (cache: TranslationCache | null) =>
+    Boolean(cache?.[lang] && cache[lang]!.trim() !== '');
+  if (store.name.trim() && !hasVal(store.nameTranslations)) return false;
+  const fullAddress = [store.province, store.city, store.district, store.address]
+    .filter(Boolean)
+    .join('');
+  if (fullAddress.trim() && !hasVal(store.addressTranslations)) return false;
+  if (store.legalPerson?.trim() && !hasVal(store.legalPersonTranslations)) return false;
+  return true;
 }
 
 export default function StoreTranslatePage() {
   const t = useTranslations();
-  const { message, modal } = App.useApp();
+  const { message } = App.useApp();
   const [collectionPoints, setCollectionPoints] = useState<CollectionPoint[]>([]);
   const [selectedCollectionPoint, setSelectedCollectionPoint] = useState<string>('');
   const [stores, setStores] = useState<Store[]>([]);
   const [loading, setLoading] = useState(false);
-  const [translating, setTranslating] = useState(false);
-  const [progress, setProgress] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
+  const [latestJob, setLatestJob] = useState<BackgroundJobRecord | null>(null);
   const [showPendingOnly, setShowPendingOnly] = useState(false);
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   const [targetLanguage, setTargetLanguage] = useState<string>('en');
   const [stats, setStats] = useState({ total: 0, translated: 0, pending: 0 });
-  
-  // 支持的目标语言
+
   const targetLanguages = [
     { value: 'en', label: 'English' },
     { value: 'fr', label: 'Français' },
@@ -90,10 +94,6 @@ export default function StoreTranslatePage() {
     { value: 'es', label: 'Español' },
   ];
 
-  // 翻译中断标记
-  const abortRef = useRef(false);
-
-  // 获取收集点列表
   const fetchCollectionPoints = useCallback(async () => {
     try {
       const response = await fetch('/api/collection-points?all=true');
@@ -106,26 +106,26 @@ export default function StoreTranslatePage() {
     }
   }, []);
 
-  // 获取门店列表
   const fetchStores = useCallback(async () => {
     if (!selectedCollectionPoint) return;
-    
+
     setLoading(true);
     try {
       const params = new URLSearchParams({
         collectionPointId: selectedCollectionPoint,
         pageSize: '9999',
+        targetLanguage,
         status: showPendingOnly ? 'pending' : '',
       });
-
       const response = await fetch(`/api/stores/translate?${params}`);
       const result = await response.json();
 
       if (response.ok) {
-        // 标记门店的翻译状态
         const storesWithStatus = result.data.map((store: Store) => ({
           ...store,
-          translateStatus: store.nameTranslations?.[targetLanguage] ? 'translated' : 'pending',
+          translateStatus: storeHasFullTranslation(store, targetLanguage)
+            ? 'translated'
+            : 'pending',
         }));
         setStores(storesWithStatus);
         setStats(result.stats || { total: 0, translated: 0, pending: 0 });
@@ -139,6 +139,24 @@ export default function StoreTranslatePage() {
     }
   }, [selectedCollectionPoint, showPendingOnly, targetLanguage, t, message]);
 
+  const fetchLatestJob = useCallback(async () => {
+    if (!selectedCollectionPoint) return;
+    try {
+      const params = new URLSearchParams({
+        collectionPointId: selectedCollectionPoint,
+        type: 'STORE_TRANSLATE',
+        limit: '1',
+      });
+      const res = await fetch(`/api/background-jobs?${params}`);
+      const result = await res.json();
+      if (res.ok) {
+        setLatestJob(result.data?.[0] ?? null);
+      }
+    } catch {
+      // ignore
+    }
+  }, [selectedCollectionPoint]);
+
   useEffect(() => {
     fetchCollectionPoints();
   }, [fetchCollectionPoints]);
@@ -146,127 +164,97 @@ export default function StoreTranslatePage() {
   useEffect(() => {
     if (selectedCollectionPoint) {
       fetchStores();
+      fetchLatestJob();
     } else {
       setStores([]);
+      setLatestJob(null);
       setStats({ total: 0, translated: 0, pending: 0 });
     }
-  }, [selectedCollectionPoint, fetchStores]);
+  }, [selectedCollectionPoint, fetchStores, fetchLatestJob]);
 
-  // 检查翻译状态
+  const pollRef = useRef<NodeJS.Timeout | null>(null);
+  const prevActiveRef = useRef(false);
+
+  useEffect(() => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+
+    const active = isActiveBackgroundJob(latestJob);
+    if (prevActiveRef.current && !active && selectedCollectionPoint) {
+      void fetchStores();
+    }
+    prevActiveRef.current = active;
+
+    if (!active || !selectedCollectionPoint) return;
+
+    pollRef.current = setInterval(() => {
+      void fetchLatestJob();
+    }, 3000);
+
+    return () => {
+      if (pollRef.current) {
+        clearInterval(pollRef.current);
+        pollRef.current = null;
+      }
+    };
+  }, [latestJob, selectedCollectionPoint, fetchLatestJob, fetchStores]);
+
   const hasTranslation = (store: Store, field: 'name' | 'address' | 'legalPerson') => {
     const translationsField = `${field}Translations` as keyof Store;
     const translations = store[translationsField] as TranslationCache | null;
-    return translations?.[targetLanguage] ? true : false;
+    return Boolean(translations?.[targetLanguage]);
   };
 
-  // 获取翻译内容
   const getTranslation = (store: Store, field: 'name' | 'address' | 'legalPerson') => {
     const translationsField = `${field}Translations` as keyof Store;
     const translations = store[translationsField] as TranslationCache | null;
     return translations?.[targetLanguage] || '';
   };
 
-  // 执行翻译
-  const handleTranslate = async (storeIds?: string[]) => {
-    const idsToTranslate = storeIds || (selectedRowKeys.length > 0 
-      ? selectedRowKeys as string[]
-      : stores.filter(s => s.translateStatus === 'pending').map(s => s.id));
-    
-    if (idsToTranslate.length === 0) {
-      message.info(t('storeTranslate.noStoresNeedTranslate'));
-      return;
-    }
+  const handleTranslate = async () => {
+    if (!selectedCollectionPoint) return;
 
-    setTranslating(true);
-    setProgress(0);
-    abortRef.current = false;
+    const targetIds =
+      selectedRowKeys.length > 0 ? (selectedRowKeys as string[]) : undefined;
 
-    const batchSize = 5; // 每批处理5个
-    const batches = [];
-    for (let i = 0; i < idsToTranslate.length; i += batchSize) {
-      batches.push(idsToTranslate.slice(i, i + batchSize));
-    }
+    setSubmitting(true);
+    try {
+      const response = await fetch('/api/background-jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'STORE_TRANSLATE',
+          collectionPointId: selectedCollectionPoint,
+          targetLanguage,
+          includeCollectionPoint: !targetIds,
+          targetIds,
+        }),
+      });
+      const result = await response.json();
 
-    let processedCount = 0;
-    const updatedStores = [...stores];
-
-    for (const batch of batches) {
-      if (abortRef.current) break;
-
-      try {
-        const response = await fetch('/api/stores/translate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            storeIds: batch,
-            targetLanguage,
-          }),
-        });
-
-        const result = await response.json();
-
-        if (response.ok) {
-          // 更新门店状态
-          result.results.forEach((r: TranslateResult) => {
-            const index = updatedStores.findIndex(s => s.id === r.storeId);
-            if (index !== -1) {
-              if (r.success) {
-                updatedStores[index] = {
-                  ...updatedStores[index],
-                  translateStatus: 'translated',
-                  nameTranslations: r.nameTranslation 
-                    ? { ...(updatedStores[index].nameTranslations || {}), [targetLanguage]: r.nameTranslation }
-                    : updatedStores[index].nameTranslations,
-                  addressTranslations: r.addressTranslation
-                    ? { ...(updatedStores[index].addressTranslations || {}), [targetLanguage]: r.addressTranslation }
-                    : updatedStores[index].addressTranslations,
-                  legalPersonTranslations: r.legalPersonTranslation
-                    ? { ...(updatedStores[index].legalPersonTranslations || {}), [targetLanguage]: r.legalPersonTranslation }
-                    : updatedStores[index].legalPersonTranslations,
-                };
-              } else {
-                updatedStores[index] = {
-                  ...updatedStores[index],
-                  translateStatus: 'failed',
-                  translateError: r.error,
-                };
-              }
-            }
-          });
+      if (response.ok) {
+        if (result.nothingToDo) {
+          message.info(t('storeTranslate.noStoresNeedTranslate'));
+        } else if (result.reused) {
+          message.info(t('backgroundJobs.jobReused'));
+          setLatestJob(result.data);
+        } else {
+          message.success(t('backgroundJobs.jobSubmitted'));
+          setLatestJob(result.data);
+          setSelectedRowKeys([]);
         }
-      } catch {
-        // 标记当前批次为失败
-        batch.forEach(storeId => {
-          const index = updatedStores.findIndex(s => s.id === storeId);
-          if (index !== -1) {
-            updatedStores[index] = {
-              ...updatedStores[index],
-              translateStatus: 'failed',
-              translateError: t('storeCleanup.networkError'),
-            };
-          }
-        });
+      } else {
+        message.error(result.message || t('common.error'));
       }
-
-      processedCount += batch.length;
-      setProgress(Math.round((processedCount / idsToTranslate.length) * 100));
-      setStores([...updatedStores]);
-
-      // 添加延迟，避免请求过快
-      if (batches.indexOf(batch) < batches.length - 1) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-      }
+    } catch {
+      message.error(t('common.error'));
+    } finally {
+      setSubmitting(false);
     }
-
-    setTranslating(false);
-    setSelectedRowKeys([]);
-    
-    // 刷新统计数据
-    fetchStores();
-    message.success(t('storeTranslate.translateComplete'));
   };
 
-  // 清除翻译
   const handleClearTranslations = async () => {
     if (selectedRowKeys.length === 0) {
       message.warning(t('common.selectAtLeastOne'));
@@ -282,13 +270,12 @@ export default function StoreTranslatePage() {
           targetLanguage,
         }),
       });
-
       const result = await response.json();
 
       if (response.ok) {
         message.success(t('storeTranslate.clearTranslationsSuccess', { count: result.count }));
         setSelectedRowKeys([]);
-        fetchStores();
+        void fetchStores();
       } else {
         message.error(result.message || t('common.error'));
       }
@@ -297,18 +284,16 @@ export default function StoreTranslatePage() {
     }
   };
 
-  // 过滤显示的数据
   const displayStores = showPendingOnly
-    ? stores.filter(s => s.translateStatus === 'pending' || s.translateStatus === 'failed')
+    ? stores.filter((s) => s.translateStatus === 'pending')
     : stores;
 
-  // 表格列
   const columns: ColumnsType<Store> = [
     {
       title: t('stores.code'),
       dataIndex: 'code',
       key: 'code',
-      width: 120,
+      width: 140,
       fixed: 'left',
     },
     {
@@ -342,7 +327,9 @@ export default function StoreTranslatePage() {
             <div>
               <Text strong>{t('storeTranslate.original')}:</Text>{' '}
               <Tooltip title={fullAddress}>
-                <Text ellipsis style={{ maxWidth: 280 }}>{fullAddress}</Text>
+                <Text ellipsis style={{ maxWidth: 280 }}>
+                  {fullAddress}
+                </Text>
               </Tooltip>
             </div>
             {hasTranslation(record, 'address') && (
@@ -366,7 +353,8 @@ export default function StoreTranslatePage() {
       render: (_, record) => (
         <div>
           <div>
-            <Text strong>{t('storeTranslate.original')}:</Text> {record.legalPerson || '-'}
+            <Text strong>{t('storeTranslate.original')}:</Text>{' '}
+            {record.legalPerson || '-'}
           </div>
           {record.legalPerson && hasTranslation(record, 'legalPerson') && (
             <div style={{ marginTop: 4 }}>
@@ -381,19 +369,16 @@ export default function StoreTranslatePage() {
       title: t('storeTranslate.translateStatus'),
       key: 'translateStatus',
       width: 120,
-      render: (_, record) => {
-        if (record.translateStatus === 'translated') {
-          return <Tag icon={<CheckCircleOutlined />} color="success">{t('storeTranslate.statusTranslated')}</Tag>;
-        }
-        if (record.translateStatus === 'failed') {
-          return (
-            <Tooltip title={record.translateError}>
-              <Tag icon={<CloseCircleOutlined />} color="error">{t('storeTranslate.statusFailed')}</Tag>
-            </Tooltip>
-          );
-        }
-        return <Tag icon={<SyncOutlined />} color="default">{t('storeTranslate.statusPending')}</Tag>;
-      },
+      render: (_, record) =>
+        record.translateStatus === 'translated' ? (
+          <Tag icon={<CheckCircleOutlined />} color="success">
+            {t('storeTranslate.statusTranslated')}
+          </Tag>
+        ) : (
+          <Tag icon={<SyncOutlined />} color="default">
+            {t('storeTranslate.statusPending')}
+          </Tag>
+        ),
     },
   ];
 
@@ -402,8 +387,8 @@ export default function StoreTranslatePage() {
     onChange: (keys: React.Key[]) => setSelectedRowKeys(keys),
   };
 
-  // 是否所有门店都已翻译
   const allTranslated = stats.total > 0 && stats.pending === 0;
+  const jobActive = isActiveBackgroundJob(latestJob);
 
   return (
     <div>
@@ -422,7 +407,7 @@ export default function StoreTranslatePage() {
         />
 
         <Row gutter={24} style={{ marginBottom: 24 }}>
-          <Col span={6}>
+          <Col xs={24} md={6}>
             <div style={{ marginBottom: 8 }}>
               <Text strong>{t('storeTranslate.selectCollectionPoint')}</Text>
               <span style={{ color: 'red' }}> *</span>
@@ -441,7 +426,7 @@ export default function StoreTranslatePage() {
               }))}
             />
           </Col>
-          <Col span={4}>
+          <Col xs={24} md={4}>
             <div style={{ marginBottom: 8 }}>
               <Text strong>{t('storeTranslate.targetLanguage')}</Text>
             </div>
@@ -452,18 +437,20 @@ export default function StoreTranslatePage() {
               options={targetLanguages}
             />
           </Col>
-          <Col span={14}>
+          <Col xs={24} md={14}>
             {selectedCollectionPoint && (
               <Space style={{ marginTop: 28 }} wrap>
                 <Button
                   type="primary"
                   icon={<TranslationOutlined />}
-                  onClick={() => handleTranslate()}
-                  loading={translating}
-                  disabled={allTranslated && selectedRowKeys.length === 0}
+                  onClick={handleTranslate}
+                  loading={submitting}
+                  disabled={jobActive || (allTranslated && selectedRowKeys.length === 0)}
                 >
                   {selectedRowKeys.length > 0
-                    ? t('storeTranslate.translateSelected', { count: selectedRowKeys.length })
+                    ? t('storeTranslate.translateSelected', {
+                        count: selectedRowKeys.length,
+                      })
                     : allTranslated
                     ? t('storeTranslate.translateComplete')
                     : t('storeTranslate.translateAll')}
@@ -485,8 +472,10 @@ export default function StoreTranslatePage() {
                 </Popconfirm>
                 <Button
                   icon={<ReloadOutlined />}
-                  onClick={fetchStores}
-                  disabled={translating}
+                  onClick={() => {
+                    void fetchStores();
+                    void fetchLatestJob();
+                  }}
                 >
                   {t('common.refresh')}
                 </Button>
@@ -501,19 +490,20 @@ export default function StoreTranslatePage() {
           </Col>
         </Row>
 
-        {translating && (
-          <Progress
-            percent={progress}
-            status="active"
-            format={() => t('storeTranslate.translating')}
+        {latestJob && (
+          <BackgroundJobCard
+            job={latestJob}
+            onUpdated={setLatestJob}
             style={{ marginBottom: 24 }}
           />
         )}
 
-        {allTranslated && !translating && selectedCollectionPoint && stores.length > 0 && (
+        {allTranslated && !jobActive && selectedCollectionPoint && stores.length > 0 && (
           <Alert
             message={t('storeTranslate.translateComplete')}
-            description={t('storeTranslate.translateSuccess', { count: stats.translated })}
+            description={t('storeTranslate.translateSuccess', {
+              count: stats.translated,
+            })}
             type="success"
             showIcon
             icon={<CheckCircleOutlined />}
@@ -523,8 +513,8 @@ export default function StoreTranslatePage() {
 
         {selectedCollectionPoint && stores.length > 0 && (
           <>
-            <Row gutter={16} style={{ marginBottom: 24 }}>
-              <Col span={6}>
+            <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
+              <Col xs={12} sm={8}>
                 <Card size="small">
                   <Statistic
                     title={t('storeTranslate.totalStores')}
@@ -532,7 +522,7 @@ export default function StoreTranslatePage() {
                   />
                 </Card>
               </Col>
-              <Col span={6}>
+              <Col xs={12} sm={8}>
                 <Card size="small">
                   <Statistic
                     title={t('storeTranslate.translatedCount')}
@@ -542,23 +532,13 @@ export default function StoreTranslatePage() {
                   />
                 </Card>
               </Col>
-              <Col span={6}>
+              <Col xs={12} sm={8}>
                 <Card size="small">
                   <Statistic
                     title={t('storeTranslate.pendingCount')}
                     value={stats.pending}
                     valueStyle={{ color: '#faad14' }}
                     prefix={<SyncOutlined />}
-                  />
-                </Card>
-              </Col>
-              <Col span={6}>
-                <Card size="small">
-                  <Statistic
-                    title={t('storeTranslate.failedCount')}
-                    value={stores.filter(s => s.translateStatus === 'failed').length}
-                    valueStyle={{ color: '#cf1322' }}
-                    prefix={<CloseCircleOutlined />}
                   />
                 </Card>
               </Col>

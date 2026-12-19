@@ -28,7 +28,8 @@ model User {
 
   // 收集点绑定关系
   collectionPoints UserCollectionPoint[]
-  isccExportJobs  IsccExportJob[]
+  isccExportJobs   IsccExportJob[]
+  backgroundJobs   BackgroundJob[]
 
   @@map("users")
 }
@@ -73,8 +74,9 @@ model CollectionPoint {
   vehicles      Vehicle[]
   users         UserCollectionPoint[]
   tasks         LedgerTask[]
-  transferTasks TransferTask[]
+  transferTasks  TransferTask[]
   isccExportJobs IsccExportJob[]
+  backgroundJobs BackgroundJob[]
 
   @@map("collection_points")
 }
@@ -127,6 +129,8 @@ model Store {
   estimatedTravelMinutes Int         @default(0) // 到收集点的预估行程时间（分钟）
   routePlanFailCount     Int         @default(0) // 路径规划失败次数（仅"无可行路线"类失败计数），达到上限后调度器不再自动重试
   routePlanLastError     String?     // 最近一次路径规划失败原因
+  geocodeFailCount       Int         @default(0) // 地理编码失败次数（地址无结果/坐标出界计次），达到上限后搁置
+  geocodeLastError       String?     // 最近一次地理编码失败原因
   status                 StoreStatus @default(ACTIVE)
   disabledAt             DateTime?
   disabledReason         String?
@@ -316,6 +320,49 @@ enum IsccExportJobStatus {
   FAILED
   EXPIRED
   CANCELLED // 用户主动停止
+}
+
+// ==================== 后台数据任务（地理编码 / 翻译） ====================
+
+model BackgroundJob {
+  id                     String              @id @default(cuid())
+  type                   BackgroundJobType
+  collectionPointId      String
+  collectionPoint        CollectionPoint     @relation(fields: [collectionPointId], references: [id], onDelete: Cascade)
+  requestedById          String?
+  requestedBy            User?               @relation(fields: [requestedById], references: [id], onDelete: SetNull)
+  status                 BackgroundJobStatus @default(PENDING)
+  targetLanguage         String?             // 翻译任务目标语言，如 "en"
+  includeCollectionPoint Boolean             @default(false) // STORE_TRANSLATE 时是否顺带补齐收集点本身译文
+  targetIds              Json?               // 可选 string[]；为空表示该收集点下所有待处理项
+  total                  Int                 @default(0)
+  processed              Int                 @default(0)
+  succeeded              Int                 @default(0)
+  failed                 Int                 @default(0)
+  errorMessage           String?
+  cancelRequestedAt      DateTime?
+  startedAt              DateTime?
+  completedAt            DateTime?
+  createdAt              DateTime            @default(now())
+  updatedAt              DateTime            @updatedAt
+
+  @@index([type, status, createdAt])
+  @@index([collectionPointId, type, createdAt])
+  @@map("background_jobs")
+}
+
+enum BackgroundJobType {
+  STORE_GEOCODE
+  STORE_TRANSLATE
+  VEHICLE_TRANSLATE
+}
+
+enum BackgroundJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  CANCELLED
 }
 
 // 收集记录（门店→收集点）

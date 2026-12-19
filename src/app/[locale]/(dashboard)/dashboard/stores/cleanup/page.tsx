@@ -12,9 +12,7 @@ import {
   Tag,
   Tooltip,
   App,
-  Progress,
   Popconfirm,
-  Descriptions,
   Row,
   Col,
   Statistic,
@@ -28,9 +26,16 @@ import {
   SyncOutlined,
   ExclamationCircleOutlined,
   CarOutlined,
+  ReloadOutlined,
 } from '@ant-design/icons';
 import { useTranslations } from 'next-intl';
 import { isRoutePlanExhausted } from '@/lib/route-plan-constants';
+import { isGeocodeExhausted } from '@/lib/geocode-constants';
+import {
+  BackgroundJobCard,
+  isActiveBackgroundJob,
+  type BackgroundJobRecord,
+} from '@/components/jobs/BackgroundJobCard';
 import type { ColumnsType } from 'antd/es/table';
 
 const { Title, Text } = Typography;
@@ -54,35 +59,34 @@ interface Store {
   estimatedTravelMinutes: number;
   routePlanFailCount?: number;
   routePlanLastError?: string | null;
+  geocodeFailCount?: number;
+  geocodeLastError?: string | null;
   status: 'ACTIVE' | 'DISABLED';
   disabledReason: string | null;
-  geocodeStatus?: 'pending' | 'success' | 'failed';
-  geocodeError?: string;
-  routeStatus?: 'pending' | 'success' | 'failed';
-  routeError?: string;
 }
 
-interface GeocodeResult {
-  storeId: string;
-  success: boolean;
-  longitude?: number;
-  latitude?: number;
-  error?: string;
+function getGeocodeDisplayStatus(
+  store: Store
+): 'success' | 'exhausted' | 'failed' | 'pending' | 'disabled' {
+  if (store.status === 'DISABLED') return 'disabled';
+  if (store.longitude && store.latitude) return 'success';
+  if (isGeocodeExhausted(store)) return 'exhausted';
+  if ((store.geocodeFailCount ?? 0) > 0 || store.geocodeLastError) return 'failed';
+  return 'pending';
 }
 
 export default function StoreCleanupPage() {
   const t = useTranslations();
-  const { message, modal } = App.useApp();
+  const { message } = App.useApp();
   const [collectionPoints, setCollectionPoints] = useState<CollectionPoint[]>([]);
   const [selectedCollectionPoint, setSelectedCollectionPoint] = useState<string>('');
   const [stores, setStores] = useState<Store[]>([]);
   const [loading, setLoading] = useState(false);
-  const [geocoding, setGeocoding] = useState(false);
-  const [progress, setProgress] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
+  const [latestJob, setLatestJob] = useState<BackgroundJobRecord | null>(null);
   const [hideSuccess, setHideSuccess] = useState(false);
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
 
-  // 获取收集点列表
   const fetchCollectionPoints = useCallback(async () => {
     try {
       const response = await fetch('/api/collection-points?all=true');
@@ -95,28 +99,21 @@ export default function StoreCleanupPage() {
     }
   }, []);
 
-  // 获取门店列表
   const fetchStores = useCallback(async () => {
     if (!selectedCollectionPoint) return;
-    
+
     setLoading(true);
     try {
       const params = new URLSearchParams({
         collectionPointId: selectedCollectionPoint,
-        pageSize: '9999', // 获取所有门店
-        isVirtual: 'false', // 只获取非虚拟门店（导入的真实数据）
+        pageSize: '9999',
+        isVirtual: 'false',
       });
-
       const response = await fetch(`/api/stores?${params}`);
       const result = await response.json();
 
       if (response.ok) {
-        // 标记门店的地理编码状态
-        const storesWithStatus = result.data.map((store: Store) => ({
-          ...store,
-          geocodeStatus: store.longitude && store.latitude ? 'success' : 'pending',
-        }));
-        setStores(storesWithStatus);
+        setStores(result.data);
       } else {
         message.error(result.message || t('common.error'));
       }
@@ -127,6 +124,24 @@ export default function StoreCleanupPage() {
     }
   }, [selectedCollectionPoint, t, message]);
 
+  const fetchLatestJob = useCallback(async () => {
+    if (!selectedCollectionPoint) return;
+    try {
+      const params = new URLSearchParams({
+        collectionPointId: selectedCollectionPoint,
+        type: 'STORE_GEOCODE',
+        limit: '1',
+      });
+      const res = await fetch(`/api/background-jobs?${params}`);
+      const result = await res.json();
+      if (res.ok) {
+        setLatestJob(result.data?.[0] ?? null);
+      }
+    } catch {
+      // ignore
+    }
+  }, [selectedCollectionPoint]);
+
   useEffect(() => {
     fetchCollectionPoints();
   }, [fetchCollectionPoints]);
@@ -134,162 +149,93 @@ export default function StoreCleanupPage() {
   useEffect(() => {
     if (selectedCollectionPoint) {
       fetchStores();
+      fetchLatestJob();
     } else {
       setStores([]);
+      setLatestJob(null);
     }
-  }, [selectedCollectionPoint, fetchStores]);
+  }, [selectedCollectionPoint, fetchStores, fetchLatestJob]);
 
-  // 自动刷新：当有待路径规划的门店时，每 5 秒刷新一次数据
-  const autoRefreshRef = useRef<NodeJS.Timeout | null>(null);
-  
+  // 轮询后台地理编码任务进度；任务结束时刷新门店列表
+  const jobPollRef = useRef<NodeJS.Timeout | null>(null);
+  const prevJobActiveRef = useRef(false);
+
   useEffect(() => {
-    // 清除之前的定时器
-    if (autoRefreshRef.current) {
-      clearInterval(autoRefreshRef.current);
-      autoRefreshRef.current = null;
+    if (jobPollRef.current) {
+      clearInterval(jobPollRef.current);
+      jobPollRef.current = null;
     }
 
-    if (!selectedCollectionPoint) return;
+    const active = isActiveBackgroundJob(latestJob);
+    if (prevJobActiveRef.current && !active && selectedCollectionPoint) {
+      void fetchStores();
+    }
+    prevJobActiveRef.current = active;
 
-    // 静默刷新函数
-    const silentRefresh = async () => {
-      try {
-        const res = await fetch(`/api/stores?${new URLSearchParams({
-          collectionPointId: selectedCollectionPoint,
-          pageSize: '9999',
-          isVirtual: 'false',
-        })}`);
-        const result = await res.json();
-        if (result.data) {
-          const storesWithStatus = result.data.map((store: Store) => ({
-            ...store,
-            geocodeStatus: store.longitude && store.latitude ? 'success' : 'pending',
-          }));
-          
-          // 检查是否还有待规划的门店（失败次数到上限的门店调度器不会再处理，不算待规划）
-          const stillPending = storesWithStatus.some((s: Store) =>
-            s.geocodeStatus === 'success' &&
-            s.longitude &&
-            s.latitude &&
-            s.estimatedTravelMinutes === 0 &&
-            !isRoutePlanExhausted(s)
-          );
-          
-          setStores(storesWithStatus);
-          
-          // 如果没有待规划的了，停止自动刷新
-          if (!stillPending && autoRefreshRef.current) {
-            clearInterval(autoRefreshRef.current);
-            autoRefreshRef.current = null;
-          }
-        }
-      } catch {
-        // 静默失败
-      }
-    };
+    if (!active || !selectedCollectionPoint) return;
 
-    // 设置定时器，每 5 秒刷新一次
-    autoRefreshRef.current = setInterval(silentRefresh, 5000);
+    jobPollRef.current = setInterval(() => {
+      void fetchLatestJob();
+    }, 3000);
 
     return () => {
-      if (autoRefreshRef.current) {
-        clearInterval(autoRefreshRef.current);
-        autoRefreshRef.current = null;
+      if (jobPollRef.current) {
+        clearInterval(jobPollRef.current);
+        jobPollRef.current = null;
       }
     };
-  }, [selectedCollectionPoint]);
+  }, [latestJob, selectedCollectionPoint, fetchLatestJob, fetchStores]);
 
-  // 执行地理编码
-  const handleGeocode = async () => {
-    const pendingStores = stores.filter(s => s.geocodeStatus === 'pending' || s.geocodeStatus === 'failed');
-    
-    if (pendingStores.length === 0) {
-      message.info(t('storeCleanup.noStoresNeedGeocode'));
-      return;
-    }
+  // 启动后台地理编码任务
+  const handleStartGeocode = async (retryExhausted = false) => {
+    if (!selectedCollectionPoint) return;
 
-    setGeocoding(true);
-    setProgress(0);
+    setSubmitting(true);
+    try {
+      const res = await fetch('/api/background-jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'STORE_GEOCODE',
+          collectionPointId: selectedCollectionPoint,
+          retryExhausted,
+        }),
+      });
+      const result = await res.json();
 
-    const batchSize = 5; // 每批处理5个（避免超过高德API QPS限制）
-    const batches = [];
-    for (let i = 0; i < pendingStores.length; i += batchSize) {
-      batches.push(pendingStores.slice(i, i + batchSize));
-    }
-
-    let processedCount = 0;
-    const updatedStores = [...stores];
-
-    for (const batch of batches) {
-      try {
-        const response = await fetch('/api/stores/geocode', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            stores: batch.map(s => ({
-              id: s.id,
-              address: [s.province, s.city, s.district, s.address].filter(Boolean).join(''),
-            })),
-          }),
-        });
-
-        const result = await response.json();
-
-        if (response.ok) {
-          // 更新门店状态
-          result.results.forEach((r: GeocodeResult) => {
-            const index = updatedStores.findIndex(s => s.id === r.storeId);
-            if (index !== -1) {
-              updatedStores[index] = {
-                ...updatedStores[index],
-                geocodeStatus: r.success ? 'success' : 'failed',
-                longitude: r.longitude || null,
-                latitude: r.latitude || null,
-                geocodeError: r.error,
-                // 与服务端一致：坐标更新后旧行程和失败计数作废，等待调度器重新规划
-                ...(r.success
-                  ? { estimatedTravelMinutes: 0, routePlanFailCount: 0, routePlanLastError: null }
-                  : {}),
-              };
-            }
-          });
-        }
-      } catch {
-        // 标记当前批次为失败
-        batch.forEach(store => {
-          const index = updatedStores.findIndex(s => s.id === store.id);
-          if (index !== -1) {
-            updatedStores[index] = {
-              ...updatedStores[index],
-              geocodeStatus: 'failed',
-              geocodeError: t('storeCleanup.networkError'),
-            };
+      if (res.ok) {
+        if (result.nothingToDo) {
+          message.info(t('storeCleanup.geocodeJobNothingToDo'));
+        } else if (result.reused) {
+          message.info(t('storeCleanup.geocodeJobReused'));
+          setLatestJob(result.data);
+        } else {
+          message.success(t('storeCleanup.geocodeJobSubmitted'));
+          setLatestJob(result.data);
+          if (retryExhausted) {
+            void fetchStores();
           }
-        });
+        }
+      } else {
+        message.error(result.message || t('common.error'));
       }
-
-      processedCount += batch.length;
-      setProgress(Math.round((processedCount / pendingStores.length) * 100));
-      setStores([...updatedStores]);
-
-      // 添加延迟，避免请求过快（高德免费API限制约3QPS）
-      if (batches.indexOf(batch) < batches.length - 1) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-      }
+    } catch {
+      message.error(t('common.error'));
+    } finally {
+      setSubmitting(false);
     }
-
-    setGeocoding(false);
-    message.success(t('storeCleanup.geocodeComplete'));
   };
 
-  // 标记选中的失败门店为停用
+  // 标记选中的失败/搁置正常门店为停用
   const handleMarkAsDisabled = async () => {
-    const failedStores = stores.filter(
-      s => selectedRowKeys.includes(s.id) && s.geocodeStatus === 'failed'
-    );
+    const failedStores = stores.filter((s) => {
+      if (!selectedRowKeys.includes(s.id)) return false;
+      const status = getGeocodeDisplayStatus(s);
+      return status === 'failed' || status === 'exhausted';
+    });
 
     if (failedStores.length === 0) {
-      message.warning(t('storeCleanup.selectFailedStores'));
+      message.warning(t('storeCleanup.selectFailedOrExhaustedStores'));
       return;
     }
 
@@ -298,25 +244,17 @@ export default function StoreCleanupPage() {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          storeIds: failedStores.map(s => s.id),
+          storeIds: failedStores.map((s) => s.id),
           status: 'DISABLED',
           disabledReason: t('storeCleanup.geocodeFailed'),
         }),
       });
-
       const result = await response.json();
 
       if (response.ok) {
         message.success(t('storeCleanup.markDisabledSuccess', { count: result.count }));
-        // 更新本地状态
-        const updatedStores = stores.map(s => {
-          if (failedStores.find(f => f.id === s.id)) {
-            return { ...s, status: 'DISABLED' as const, disabledReason: t('storeCleanup.geocodeFailed') };
-          }
-          return s;
-        });
-        setStores(updatedStores);
         setSelectedRowKeys([]);
+        void fetchStores();
       } else {
         message.error(result.message || t('common.error'));
       }
@@ -325,36 +263,40 @@ export default function StoreCleanupPage() {
     }
   };
 
-  // 统计数据
+  const activeStores = stores.filter((s) => s.status === 'ACTIVE');
   const stats = {
     total: stores.length,
-    success: stores.filter(s => s.geocodeStatus === 'success').length,
-    failed: stores.filter(s => s.geocodeStatus === 'failed').length,
-    pending: stores.filter(s => s.geocodeStatus === 'pending').length,
-    disabled: stores.filter(s => s.status === 'DISABLED').length,
-    // 待路径规划：已有坐标但行程为0、且失败次数未到上限的门店
-    routePending: stores.filter(s =>
-      s.geocodeStatus === 'success' &&
-      s.longitude &&
-      s.latitude &&
-      s.estimatedTravelMinutes === 0 &&
-      !isRoutePlanExhausted(s)
+    success: activeStores.filter((s) => s.longitude && s.latitude).length,
+    failed: activeStores.filter((s) => getGeocodeDisplayStatus(s) === 'failed').length,
+    exhausted: activeStores.filter((s) => getGeocodeDisplayStatus(s) === 'exhausted').length,
+    pending: activeStores.filter((s) => getGeocodeDisplayStatus(s) === 'pending').length,
+    disabled: stores.filter((s) => s.status === 'DISABLED').length,
+    routePending: activeStores.filter(
+      (s) =>
+        s.longitude &&
+        s.latitude &&
+        s.estimatedTravelMinutes === 0 &&
+        !isRoutePlanExhausted(s)
     ).length,
-    // 路径规划失败次数到上限、需要重新地理编码或人工处理的门店
-    routeExhausted: stores.filter(s =>
-      s.estimatedTravelMinutes === 0 && isRoutePlanExhausted(s)
+    routeExhausted: activeStores.filter(
+      (s) => s.estimatedTravelMinutes === 0 && isRoutePlanExhausted(s)
     ).length,
   };
 
-  // 是否所有门店都已经有坐标（无需编码）
-  const allGeocoded = stats.total > 0 && stats.pending === 0 && stats.failed === 0;
+  const needGeocodeCount = stats.pending + stats.failed;
+  const allGeocoded =
+    activeStores.length > 0 &&
+    needGeocodeCount === 0 &&
+    stats.exhausted === 0;
+  const jobActive = isActiveBackgroundJob(latestJob);
 
-  // 过滤显示的数据
   const displayStores = hideSuccess
-    ? stores.filter(s => s.geocodeStatus === 'failed' || s.geocodeStatus === 'pending')
+    ? stores.filter((s) => {
+        const st = getGeocodeDisplayStatus(s);
+        return st === 'pending' || st === 'failed' || st === 'exhausted';
+      })
     : stores;
 
-  // 表格列
   const columns: ColumnsType<Store> = [
     {
       title: t('stores.code'),
@@ -373,7 +315,7 @@ export default function StoreCleanupPage() {
     {
       title: t('stores.address'),
       key: 'fullAddress',
-      width: 300,
+      width: 280,
       ellipsis: true,
       render: (_, record) => (
         <span>
@@ -386,57 +328,84 @@ export default function StoreCleanupPage() {
     {
       title: t('storeCleanup.coordinates'),
       key: 'coordinates',
-      width: 200,
-      render: (_, record) => (
+      width: 190,
+      render: (_, record) =>
         record.longitude && record.latitude ? (
           <Text type="success">
             <EnvironmentOutlined /> {record.longitude.toFixed(6)}, {record.latitude.toFixed(6)}
           </Text>
         ) : (
           <Text type="secondary">-</Text>
-        )
-      ),
+        ),
     },
     {
       title: t('storeCleanup.geocodeStatus'),
       key: 'geocodeStatus',
-      width: 120,
+      width: 150,
       render: (_, record) => {
-        if (record.geocodeStatus === 'success') {
-          return <Tag icon={<CheckCircleOutlined />} color="success">{t('storeCleanup.geocodeSuccess')}</Tag>;
+        const st = getGeocodeDisplayStatus(record);
+        if (st === 'disabled') {
+          return <Tag color="default">{t('status.disabled')}</Tag>;
         }
-        if (record.geocodeStatus === 'failed') {
+        if (st === 'success') {
           return (
-            <Tag icon={<CloseCircleOutlined />} color="error">
-              {t('storeCleanup.geocodeFailedTag')}
+            <Tag icon={<CheckCircleOutlined />} color="success">
+              {t('storeCleanup.geocodeSuccess')}
             </Tag>
           );
         }
-        return <Tag icon={<SyncOutlined />} color="default">{t('storeCleanup.geocodePending')}</Tag>;
+        if (st === 'exhausted') {
+          return (
+            <Tag icon={<CloseCircleOutlined />} color="error">
+              {t('storeCleanup.geocodeExhausted')} ×{record.geocodeFailCount}
+            </Tag>
+          );
+        }
+        if (st === 'failed') {
+          return (
+            <Tag icon={<CloseCircleOutlined />} color="warning">
+              {t('storeCleanup.geocodeFailedTag')} ×{record.geocodeFailCount || 1}
+            </Tag>
+          );
+        }
+        return (
+          <Tag icon={<SyncOutlined />} color="default">
+            {t('storeCleanup.geocodePending')}
+          </Tag>
+        );
       },
     },
     {
       title: t('storeCleanup.errorReason'),
-      dataIndex: 'geocodeError',
-      key: 'geocodeError',
-      width: 200,
+      dataIndex: 'geocodeLastError',
+      key: 'geocodeLastError',
+      width: 220,
       ellipsis: true,
-      render: (v) => v || '-',
+      render: (v) =>
+        v ? (
+          <Tooltip title={v}>
+            <Text type="danger" ellipsis style={{ maxWidth: 200 }}>
+              {v}
+            </Text>
+          </Tooltip>
+        ) : (
+          '-'
+        ),
     },
     {
       title: t('storeCleanup.estimatedTime'),
       dataIndex: 'estimatedTravelMinutes',
       key: 'estimatedTravelMinutes',
-      width: 120,
+      width: 130,
       render: (v, record) => {
-        if (record.routeStatus === 'success' || v) {
-          return <Text type="success"><CarOutlined /> {v} {t('storeCleanup.minutes')}</Text>;
-        }
-        if (record.routeStatus === 'failed') {
-          return <Text type="danger">{record.routeError || '-'}</Text>;
+        if (v) {
+          return (
+            <Text type="success">
+              <CarOutlined /> {v} {t('storeCleanup.minutes')}
+            </Text>
+          );
         }
         if (isRoutePlanExhausted(record)) {
-          // 自动规划连续失败到上限，调度器不再重试；重新地理编码会清零计数
           return (
             <Tooltip title={record.routePlanLastError || ''}>
               <Tag color="error">
@@ -445,7 +414,7 @@ export default function StoreCleanupPage() {
             </Tooltip>
           );
         }
-        if (record.geocodeStatus === 'success') {
+        if (record.status === 'ACTIVE' && record.longitude && record.latitude) {
           return <Tag color="default">{t('storeCleanup.routePending')}</Tag>;
         }
         return <Text type="secondary">-</Text>;
@@ -455,7 +424,7 @@ export default function StoreCleanupPage() {
       title: t('common.status'),
       dataIndex: 'status',
       key: 'status',
-      width: 100,
+      width: 90,
       render: (status) => (
         <Tag color={status === 'ACTIVE' ? 'success' : 'error'}>
           {status === 'ACTIVE' ? t('status.active') : t('status.disabled')}
@@ -467,9 +436,12 @@ export default function StoreCleanupPage() {
   const rowSelection = {
     selectedRowKeys,
     onChange: (keys: React.Key[]) => setSelectedRowKeys(keys),
-    getCheckboxProps: (record: Store) => ({
-      disabled: record.geocodeStatus !== 'failed',
-    }),
+    getCheckboxProps: (record: Store) => {
+      const st = getGeocodeDisplayStatus(record);
+      return {
+        disabled: st !== 'failed' && st !== 'exhausted',
+      };
+    },
   };
 
   return (
@@ -482,14 +454,14 @@ export default function StoreCleanupPage() {
       <Card variant="borderless" style={{ marginBottom: 24 }}>
         <Alert
           message={t('storeCleanup.description')}
-          description={t('storeCleanup.descriptionDetail')}
+          description={t('storeCleanup.geocodeBackgroundDesc')}
           type="info"
           showIcon
           style={{ marginBottom: 24 }}
         />
 
         <Row gutter={24} style={{ marginBottom: 24 }}>
-          <Col span={8}>
+          <Col xs={24} md={8}>
             <div style={{ marginBottom: 8 }}>
               <Text strong>{t('storeCleanup.selectCollectionPoint')}</Text>
               <span style={{ color: 'red' }}> *</span>
@@ -508,18 +480,30 @@ export default function StoreCleanupPage() {
               }))}
             />
           </Col>
-          <Col span={16}>
+          <Col xs={24} md={16}>
             {selectedCollectionPoint && (
-              <Space style={{ marginTop: 28 }}>
+              <Space style={{ marginTop: 28 }} wrap>
                 <Button
                   type="primary"
                   icon={<EnvironmentOutlined />}
-                  onClick={handleGeocode}
-                  loading={geocoding}
-                  disabled={allGeocoded}
+                  onClick={() => handleStartGeocode(false)}
+                  loading={submitting}
+                  disabled={jobActive || needGeocodeCount === 0}
                 >
-                  {allGeocoded ? t('storeCleanup.allGeocoded') : t('storeCleanup.startGeocode')}
+                  {allGeocoded
+                    ? t('storeCleanup.allGeocoded')
+                    : t('storeCleanup.startBackgroundGeocode')}
                 </Button>
+                {stats.exhausted > 0 && (
+                  <Button
+                    icon={<ReloadOutlined />}
+                    onClick={() => handleStartGeocode(true)}
+                    loading={submitting}
+                    disabled={jobActive}
+                  >
+                    {t('storeCleanup.retryExhausted', { count: stats.exhausted })}
+                  </Button>
+                )}
                 <Popconfirm
                   title={t('storeCleanup.markDisabledConfirm')}
                   onConfirm={handleMarkAsDisabled}
@@ -534,10 +518,19 @@ export default function StoreCleanupPage() {
                     {t('storeCleanup.markAsDisabled', { count: selectedRowKeys.length })}
                   </Button>
                 </Popconfirm>
+                <Button
+                  icon={<ReloadOutlined />}
+                  onClick={() => {
+                    void fetchStores();
+                    void fetchLatestJob();
+                  }}
+                >
+                  {t('common.refresh')}
+                </Button>
                 <Switch
                   checked={hideSuccess}
                   onChange={setHideSuccess}
-                  checkedChildren={t('storeCleanup.showPendingAndFailed')}
+                  checkedChildren={t('storeCleanup.showPendingFailedExhausted')}
                   unCheckedChildren={t('storeCleanup.showAll')}
                 />
               </Space>
@@ -545,16 +538,15 @@ export default function StoreCleanupPage() {
           </Col>
         </Row>
 
-        {geocoding && (
-          <Progress
-            percent={progress}
-            status="active"
-            format={() => t('storeCleanup.geocodingProgress')}
+        {latestJob && (
+          <BackgroundJobCard
+            job={latestJob}
+            onUpdated={setLatestJob}
             style={{ marginBottom: 24 }}
           />
         )}
 
-        {allGeocoded && !geocoding && (
+        {allGeocoded && !jobActive && (
           <Alert
             message={t('storeCleanup.allGeocodedMessage')}
             description={t('storeCleanup.allGeocodedDesc')}
@@ -567,8 +559,8 @@ export default function StoreCleanupPage() {
 
         {selectedCollectionPoint && stores.length > 0 && (
           <>
-            <Row gutter={16} style={{ marginBottom: 24 }}>
-              <Col span={4}>
+            <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
+              <Col xs={12} sm={8} md={4}>
                 <Card size="small">
                   <Statistic
                     title={t('storeCleanup.totalStores')}
@@ -576,7 +568,7 @@ export default function StoreCleanupPage() {
                   />
                 </Card>
               </Col>
-              <Col span={4}>
+              <Col xs={12} sm={8} md={4}>
                 <Card size="small">
                   <Statistic
                     title={t('storeCleanup.geocodeSuccess')}
@@ -586,17 +578,24 @@ export default function StoreCleanupPage() {
                   />
                 </Card>
               </Col>
-              <Col span={4}>
+              <Col xs={12} sm={8} md={4}>
                 <Card size="small">
                   <Statistic
                     title={t('storeCleanup.geocodeFailedCount')}
-                    value={stats.failed}
+                    value={stats.failed + stats.exhausted}
                     valueStyle={{ color: '#cf1322' }}
                     prefix={<CloseCircleOutlined />}
                   />
+                  {stats.exhausted > 0 && (
+                    <Text type="danger" style={{ fontSize: 12 }}>
+                      {t('storeCleanup.geocodeExhaustedCount', {
+                        count: stats.exhausted,
+                      })}
+                    </Text>
+                  )}
                 </Card>
               </Col>
-              <Col span={4}>
+              <Col xs={12} sm={8} md={4}>
                 <Card size="small">
                   <Statistic
                     title={t('storeCleanup.geocodePending')}
@@ -606,22 +605,26 @@ export default function StoreCleanupPage() {
                   />
                 </Card>
               </Col>
-              <Col span={4}>
+              <Col xs={12} sm={8} md={4}>
                 <Card size="small">
                   <Statistic
                     title={t('storeCleanup.routePendingCount')}
                     value={stats.routePending}
                     valueStyle={{ color: '#1890ff' }}
-                    prefix={stats.routePending > 0 ? <SyncOutlined spin /> : <CarOutlined />}
+                    prefix={
+                      stats.routePending > 0 ? <SyncOutlined spin /> : <CarOutlined />
+                    }
                   />
                   {stats.routeExhausted > 0 && (
                     <Text type="danger" style={{ fontSize: 12 }}>
-                      {t('storeCleanup.routeExhaustedCount', { count: stats.routeExhausted })}
+                      {t('storeCleanup.routeExhaustedCount', {
+                        count: stats.routeExhausted,
+                      })}
                     </Text>
                   )}
                 </Card>
               </Col>
-              <Col span={4}>
+              <Col xs={12} sm={8} md={4}>
                 <Card size="small">
                   <Statistic
                     title={t('storeCleanup.disabledCount')}
@@ -638,7 +641,7 @@ export default function StoreCleanupPage() {
               rowKey="id"
               loading={loading}
               rowSelection={rowSelection}
-              scroll={{ x: 1400, y: 500 }}
+              scroll={{ x: 1450, y: 500 }}
               pagination={{
                 pageSize: 50,
                 showTotal: (total) => t('common.total', { count: total }),
@@ -660,4 +663,3 @@ export default function StoreCleanupPage() {
     </div>
   );
 }
-

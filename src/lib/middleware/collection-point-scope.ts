@@ -181,6 +181,33 @@ export const collectionPointScopeMiddleware: Middleware = async (ctx, request, n
         },
       },
 
+      // 后台数据任务（地理编码 / 翻译）
+      backgroundJob: {
+        async findMany({ args, query }) {
+          args.where = { ...args.where, collectionPointId: { in: collectionPointIds } };
+          return query(args);
+        },
+        async findFirst({ args, query }) {
+          args.where = { ...args.where, collectionPointId: { in: collectionPointIds } };
+          return query(args);
+        },
+        async findUnique({ args, query }) {
+          const result = await query(args);
+          if (
+            result &&
+            result.collectionPointId &&
+            !collectionPointIds.includes(result.collectionPointId)
+          ) {
+            return null;
+          }
+          return result;
+        },
+        async count({ args, query }) {
+          args.where = { ...args.where, collectionPointId: { in: collectionPointIds } };
+          return query(args);
+        },
+      },
+
       // 收集记录：通过关联的 task 过滤
       collectionRecord: {
         async findMany({ args, query }) {

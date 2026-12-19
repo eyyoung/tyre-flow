@@ -1,6 +1,6 @@
-"use client";
+'use client';
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Card,
   Table,
@@ -19,43 +19,95 @@ import {
   Col,
   Select,
   Checkbox,
-} from "antd";
+  Switch,
+} from 'antd';
 import {
   FileExcelOutlined,
   CheckCircleOutlined,
   ImportOutlined,
   ArrowLeftOutlined,
   EnvironmentOutlined,
-} from "@ant-design/icons";
-import { useTranslations } from "next-intl";
-import type { ColumnsType } from "antd/es/table";
-import type { UploadFile, RcFile } from "antd/es/upload/interface";
-import { useCollectionPoint } from "@/contexts/CollectionPointContext";
+  ClearOutlined,
+  TranslationOutlined,
+} from '@ant-design/icons';
+import { useLocale, useTranslations } from 'next-intl';
+import Link from 'next/link';
+import type { ColumnsType } from 'antd/es/table';
+import type { UploadFile } from 'antd/es/upload/interface';
+import { useCollectionPoint } from '@/contexts/CollectionPointContext';
 import {
   checkCityConsistency,
   rowMentionsCity,
-} from "@/lib/store-city-check";
+} from '@/lib/store-city-check';
+import {
+  BackgroundJobCard,
+  isActiveBackgroundJob,
+  type BackgroundJobRecord,
+} from '@/components/jobs/BackgroundJobCard';
 
 const { Title, Text } = Typography;
 const { Dragger } = Upload;
 
 interface PreviewStore {
-  key: string;
+  sourceFile: string;
+  sourceRow: number;
   name: string;
-  businessStatus: string; // 经营状态：开业/停业/注销等
-  category: string; // 来源分类：机动车回收拆解等
-  legalPerson: string;
-  phone: string;
-  businessLicense: string;
+  businessStatus: string;
+  category: string;
+  legalPerson: string | null;
+  contactPhone: string | null;
+  businessLicense: string | null;
   address: string;
-  province: string;
-  city: string;
-  district: string;
+  province: string | null;
+  city: string | null;
+  district: string | null;
   longitude: number | null;
   latitude: number | null;
-  estimatedTravelMinutes: number | null; // 预估行程（分钟）
-  isValid: boolean;
-  errorMsg?: string;
+  estimatedTravelMinutes: number | null;
+}
+
+interface FileSummary {
+  fileName: string;
+  detectedFormat: 'xlsx' | 'xls' | 'csv';
+  encoding?: 'utf-8' | 'gb18030';
+  headerRowNumber: number;
+  rawRows: number;
+  matchedFields: string[];
+}
+
+interface PreviewResponse {
+  previewToken: string;
+  summary: {
+    totalRawRows: number;
+    filteredEmptyName: number;
+    filteredInactiveStatus: number;
+    filteredShortName: number;
+    filteredByKeyword: number;
+    filteredMissingAddress: number;
+    dedupInBatch: number;
+    dedupInDb: number;
+    readyCount: number;
+    withCoordsCount: number;
+    needGeocodeCount: number;
+  };
+  cityCheck: {
+    checked: boolean;
+    cityCore: string;
+    total: number;
+    mismatch: number;
+    ratio: number;
+    blocked: boolean;
+  };
+  cityMismatchSamples: string[];
+  configUsed: {
+    enableKeywordFilter: boolean;
+    minNameLength: number;
+    whitelistCount: number;
+    blacklistCount: number;
+  };
+  fileSummaries: FileSummary[];
+  previewRows: PreviewStore[];
+  totalReadyCount: number;
 }
 
 interface ImportResult {
@@ -63,22 +115,34 @@ interface ImportResult {
   failed: number;
   skipped: number;
   errors: string[];
+  jobs?: {
+    geocodeJob: BackgroundJobRecord | null;
+    translateJob: BackgroundJobRecord | null;
+  };
 }
 
 export default function StoreImportPage() {
   const t = useTranslations();
+  const locale = useLocale();
   const { message, modal } = App.useApp();
   const { collectionPoints, currentCollectionPoint, getTranslatedName } =
     useCollectionPoint();
+
   const [currentStep, setCurrentStep] = useState(0);
   const [fileList, setFileList] = useState<UploadFile[]>([]);
-  const [previewData, setPreviewData] = useState<PreviewStore[]>([]);
+  const [enableKeywordFilter, setEnableKeywordFilter] = useState(true);
+  const [autoStartJobs, setAutoStartJobs] = useState(true);
+  const [uploading, setUploading] = useState(false);
+  const [previewData, setPreviewData] = useState<PreviewResponse | null>(null);
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<ImportResult | null>(null);
-  // 目标收集点：在本页显式选择；用户没选之前默认取顶栏当前收集点
+
+  const [geocodeJob, setGeocodeJob] = useState<BackgroundJobRecord | null>(null);
+  const [translateJob, setTranslateJob] = useState<BackgroundJobRecord | null>(null);
+  const pollRef = useRef<NodeJS.Timeout | null>(null);
+
   const [selectedCpId, setSelectedCpId] = useState<string | null>(null);
   const targetCpId = selectedCpId ?? currentCollectionPoint?.id ?? null;
-  // 城市一致性校验未通过时，用户必须勾选确认才能导入
   const [cityConfirmed, setCityConfirmed] = useState(false);
 
   const targetCollectionPoint = useMemo(
@@ -86,38 +150,94 @@ export default function StoreImportPage() {
     [collectionPoints, targetCpId]
   );
 
-  const validStores = useMemo(
-    () => previewData.filter((s) => s.isValid),
-    [previewData]
-  );
+  // 预览阶段若切换目标收集点，实时按新城市重算城市一致性（最终入库服务端还会再核验一次）
+  const liveCityCheck = useMemo(() => {
+    if (!previewData) return null;
+    if (previewData.previewRows.length === previewData.totalReadyCount) {
+      return checkCityConsistency(
+        previewData.previewRows,
+        targetCollectionPoint?.city
+      );
+    }
+    if (targetCpId && previewData.cityCheck.cityCore) {
+      const targetCore = checkCityConsistency([], targetCollectionPoint?.city).cityCore;
+      if (targetCore === previewData.cityCheck.cityCore) {
+        return previewData.cityCheck;
+      }
+    }
+    return checkCityConsistency(
+      previewData.previewRows,
+      targetCollectionPoint?.city
+    );
+  }, [previewData, targetCollectionPoint, targetCpId]);
 
-  // 城市一致性：待导入记录的城市/地址是否提到目标收集点所在城市
-  const cityCheck = useMemo(
-    () => checkCityConsistency(validStores, targetCollectionPoint?.city),
-    [validStores, targetCollectionPoint]
-  );
-
-  const cityMismatchSamples = useMemo(() => {
-    if (!cityCheck.checked || cityCheck.mismatch === 0) return "";
-    return validStores
-      .filter((s) => !rowMentionsCity(s, cityCheck.cityCore))
+  const liveCityMismatchSamples = useMemo(() => {
+    if (!previewData || !liveCityCheck?.checked || liveCityCheck.mismatch === 0) {
+      return '';
+    }
+    return previewData.previewRows
+      .filter((s) => !rowMentionsCity(s, liveCityCheck.cityCore))
       .slice(0, 3)
       .map((s) => s.name)
-      .join("、");
-  }, [validStores, cityCheck]);
+      .join('、');
+  }, [previewData, liveCityCheck]);
 
   const collectionPointOptions = useMemo(
     () =>
       collectionPoints
-        .filter((cp) => cp.status !== "DISABLED" || cp.id === targetCpId)
+        .filter((cp) => cp.status !== 'DISABLED' || cp.id === targetCpId)
         .map((cp) => ({
           value: cp.id,
           label: `${cp.code} · ${getTranslatedName(cp)}${
-            cp.city ? `（${cp.city}）` : ""
+            cp.city ? `（${cp.city}）` : ''
           }`,
         })),
     [collectionPoints, targetCpId, getTranslatedName]
   );
+
+  // 导入完成页轮询后台任务进度
+  useEffect(() => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+
+    const activeIds: Array<{ kind: 'geocode' | 'translate'; id: string }> = [];
+    if (isActiveBackgroundJob(geocodeJob) && geocodeJob) {
+      activeIds.push({ kind: 'geocode', id: geocodeJob.id });
+    }
+    if (isActiveBackgroundJob(translateJob) && translateJob) {
+      activeIds.push({ kind: 'translate', id: translateJob.id });
+    }
+
+    if (currentStep !== 2 || activeIds.length === 0) return;
+
+    const poll = async () => {
+      await Promise.all(
+        activeIds.map(async ({ kind, id }) => {
+          try {
+            const res = await fetch(`/api/background-jobs/${id}`);
+            if (!res.ok) return;
+            const json = await res.json();
+            if (json.data) {
+              if (kind === 'geocode') setGeocodeJob(json.data);
+              else setTranslateJob(json.data);
+            }
+          } catch {
+            // 静默重试
+          }
+        })
+      );
+    };
+
+    pollRef.current = setInterval(() => void poll(), 3000);
+    return () => {
+      if (pollRef.current) {
+        clearInterval(pollRef.current);
+        pollRef.current = null;
+      }
+    };
+  }, [currentStep, geocodeJob, translateJob]);
 
   const handleTargetChange = (id: string) => {
     setSelectedCpId(id);
@@ -126,277 +246,77 @@ export default function StoreImportPage() {
 
   const targetSelector = (
     <div style={{ marginBottom: 16 }}>
-      <Text strong style={{ display: "block", marginBottom: 8 }}>
+      <Text strong style={{ display: 'block', marginBottom: 8 }}>
         <EnvironmentOutlined style={{ marginRight: 6 }} />
-        {t("storeImport.selectCollectionPoint")}
+        {t('storeImport.selectCollectionPoint')}
       </Text>
       <Select
-        style={{ width: "100%", maxWidth: 480 }}
+        style={{ width: '100%', maxWidth: 480 }}
         size="large"
         showSearch
         optionFilterProp="label"
-        placeholder={t("storeImport.selectCollectionPointPlaceholder")}
+        placeholder={t('storeImport.selectCollectionPointPlaceholder')}
         value={targetCpId ?? undefined}
         options={collectionPointOptions}
         onChange={handleTargetChange}
       />
-      <Text type="secondary" style={{ display: "block", marginTop: 6 }}>
-        {t("storeImport.targetHint")}
+      <Text type="secondary" style={{ display: 'block', marginTop: 6 }}>
+        {t('storeImport.targetHint')}
       </Text>
     </div>
   );
 
-  // 清理企业名称：移除括号内的内容（支持中英文括号）
-  const cleanCompanyName = (name: string): string => {
-    if (!name) return "";
-    return name
-      .replace(/（[^）]*）/g, "") // 中文括号
-      .replace(/\([^)]*\)/g, "") // 英文括号
-      .trim();
-  };
-
-  // 轮胎回收相关关键词（白名单）
-  const TIRE_RELATED_KEYWORDS = [
-    "轮胎",
-    "补胎",
-    "汽车",
-    "汽修",
-    "汽车修理",
-    "汽车服务",
-    "汽车配件",
-    "汽配",
-    "汽贸",
-    "车胎",
-    "换胎",
-    "修车",
-    "洗车",
-    "胎",
-  ];
-
-  // 排除关键词（黑名单）- 虽然包含白名单关键词但与轮胎回收无关
-  const BLACKLIST_KEYWORDS = [
-    "汽车租赁",
-    "汽车金融",
-    "汽车保险",
-    "车行",
-  ];
-
-  // 检查企业名称是否包含轮胎回收相关关键词（排除黑名单）
-  const isTireRelated = (name: string): boolean => {
-    if (!name) return false;
-    // 先检查黑名单
-    if (BLACKLIST_KEYWORDS.some((keyword) => name.includes(keyword))) {
-      return false;
-    }
-    // 再检查白名单
-    return TIRE_RELATED_KEYWORDS.some((keyword) => name.includes(keyword));
-  };
-
-  // 解析CSV行（正确处理引号内的逗号）
-  const parseCSVLine = (line: string): string[] => {
-    const values: string[] = [];
-    let current = "";
-    let inQuotes = false;
-
-    for (let i = 0; i < line.length; i++) {
-      const char = line[i];
-      const nextChar = line[i + 1];
-
-      if (char === '"') {
-        if (inQuotes && nextChar === '"') {
-          // 双引号转义：两个连续双引号表示一个双引号
-          current += '"';
-          i++; // 跳过下一个引号
-        } else {
-          // 切换引号状态
-          inQuotes = !inQuotes;
-        }
-      } else if (char === "," && !inQuotes) {
-        // 字段分隔符（不在引号内）
-        values.push(current.trim());
-        current = "";
-      } else {
-        current += char;
-      }
-    }
-    // 添加最后一个字段
-    values.push(current.trim());
-
-    return values;
-  };
-
-  // 解析CSV文件
-  const parseCSV = (text: string): PreviewStore[] => {
-    const lines = text.split("\n");
-    const stores: PreviewStore[] = [];
-
-    // 找到表头行（包含"企业名称"的行）
-    let headerIndex = -1;
-    let headers: string[] = [];
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (line.includes("企业名称")) {
-        headerIndex = i;
-        headers = parseCSVLine(line);
-        break;
-      }
-    }
-
-    if (headerIndex === -1) {
-      message.error(t("storeImport.invalidFormat"));
-      return [];
-    }
-
-    // 定义字段映射
-    const fieldMap: Record<string, string> = {
-      企业名称: "name",
-      经营状态: "businessStatus", // 爱企查格式：开业/停业/注销等
-      来源分类: "category", // stores.csv 格式：机动车回收拆解等（非经营状态）
-      法定代表人: "legalPerson",
-      电话: "phone",
-      统一社会信用代码: "businessLicense",
-      注册地址: "address",
-      所属省份: "province",
-      所属城市: "city",
-      所属区县: "district",
-      经度: "longitude",
-      纬度: "latitude",
-      预估行程: "estimatedTravelMinutes", // 预估行程（分钟）
-      "预估行程(分钟)": "estimatedTravelMinutes", // 兼容导出格式
-    };
-
-    // 获取字段索引
-    const fieldIndexMap: Record<string, number> = {};
-    headers.forEach((header, index) => {
-      const cleanHeader = header.trim();
-      if (fieldMap[cleanHeader]) {
-        fieldIndexMap[fieldMap[cleanHeader]] = index;
-      }
-    });
-
-    // 解析数据行
-    let filteredByLength = 0;
-    let filteredByKeyword = 0;
-    for (let i = headerIndex + 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-
-      // 使用正确的CSV解析（处理引号内的逗号）
-      const values = parseCSVLine(line);
-
-      const rawName = values[fieldIndexMap["name"]]?.trim() || "";
-      if (!rawName) continue;
-
-      // 清理企业名称（移除括号内容）
-      const name = cleanCompanyName(rawName);
-
-      // 过滤掉名称长度 <= 5 的记录
-      if (name.length <= 5) {
-        filteredByLength++;
-        continue;
-      }
-
-      // 过滤掉不包含轮胎回收相关关键词的记录
-      if (!isTireRelated(name)) {
-        filteredByKeyword++;
-        continue;
-      }
-
-      const businessStatus =
-        values[fieldIndexMap["businessStatus"]]?.trim() || ""; // 经营状态
-      const category = values[fieldIndexMap["category"]]?.trim() || ""; // 来源分类
-      const legalPerson = values[fieldIndexMap["legalPerson"]]?.trim() || "";
-      const phone = values[fieldIndexMap["phone"]]?.trim() || "";
-      const businessLicense =
-        values[fieldIndexMap["businessLicense"]]?.trim() || "";
-      const address = values[fieldIndexMap["address"]]?.trim() || "";
-      const province = values[fieldIndexMap["province"]]?.trim() || "";
-      const city = values[fieldIndexMap["city"]]?.trim() || "";
-      const district = values[fieldIndexMap["district"]]?.trim() || "";
-
-      // 解析经纬度
-      const longitudeStr = values[fieldIndexMap["longitude"]]?.trim() || "";
-      const latitudeStr = values[fieldIndexMap["latitude"]]?.trim() || "";
-      const longitude = longitudeStr ? parseFloat(longitudeStr) : null;
-      const latitude = latitudeStr ? parseFloat(latitudeStr) : null;
-
-      // 解析预估行程
-      const estimatedTravelStr =
-        values[fieldIndexMap["estimatedTravelMinutes"]]?.trim() || "";
-      const estimatedTravelMinutes = estimatedTravelStr
-        ? parseInt(estimatedTravelStr, 10)
-        : null;
-
-      // 验证数据
-      const isValid = !!name && !!address;
-      const errorMsg = !name
-        ? t("storeImport.errorNoName")
-        : !address
-        ? t("storeImport.errorNoAddress")
-        : undefined;
-
-      stores.push({
-        key: `${i}-${name}`,
-        name,
-        businessStatus,
-        category,
-        legalPerson,
-        phone,
-        businessLicense,
-        address,
-        province,
-        city,
-        district,
-        longitude: longitude && !isNaN(longitude) ? longitude : null,
-        latitude: latitude && !isNaN(latitude) ? latitude : null,
-        estimatedTravelMinutes:
-          estimatedTravelMinutes && !isNaN(estimatedTravelMinutes)
-            ? estimatedTravelMinutes
-            : null,
-        isValid,
-        errorMsg,
-      });
-    }
-
-    // 显示过滤信息
-    if (filteredByLength > 0 || filteredByKeyword > 0) {
-      message.info(
-        t("storeImport.filteredSummary", {
-          lengthCount: filteredByLength,
-          keywordCount: filteredByKeyword,
-        })
-      );
-    }
-
-    return stores;
-  };
-
-  // 文件上传前处理
-  const handleBeforeUpload = (file: RcFile) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const text = e.target?.result as string;
-      const stores = parseCSV(text);
-      setPreviewData(stores);
-      if (stores.length > 0) {
-        setCurrentStep(1);
-      }
-    };
-    reader.readAsText(file, "UTF-8");
-
-    setFileList([file]);
-    return false; // 阻止自动上传
-  };
-
-  // 点击导入：先弹确认框，明确目标收集点和数量，再真正提交
-  const handleImport = () => {
+  // 上传并触发服务端清洗预览
+  const handlePreview = async () => {
     if (!targetCollectionPoint) {
-      message.error(t("ledgers.selectCollectionPointRequired"));
+      message.error(t('ledgers.selectCollectionPointRequired'));
       return;
     }
-    if (cityCheck.blocked && !cityConfirmed) {
-      message.warning(t("storeImport.cityMismatchConfirm"));
+    const rawFiles = fileList
+      .map((f) => f.originFileObj)
+      .filter((f): f is NonNullable<UploadFile['originFileObj']> => Boolean(f));
+    if (rawFiles.length === 0) {
+      message.warning(t('common.selectAtLeastOne'));
+      return;
+    }
+
+    setUploading(true);
+    try {
+      const formData = new FormData();
+      formData.append('collectionPointId', targetCollectionPoint.id);
+      formData.append('enableKeywordFilter', String(enableKeywordFilter));
+      rawFiles.forEach((file) => {
+        formData.append('files', file);
+      });
+
+      const response = await fetch('/api/stores/import/preview', {
+        method: 'POST',
+        body: formData,
+      });
+      const result = await response.json();
+
+      if (response.ok) {
+        setPreviewData(result);
+        setCityConfirmed(false);
+        setCurrentStep(1);
+      } else {
+        message.error(result.message || t('common.error'), 6);
+      }
+    } catch {
+      message.error(t('common.error'));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  // 点击确认导入
+  const handleImport = () => {
+    if (!targetCollectionPoint || !previewData) {
+      message.error(t('ledgers.selectCollectionPointRequired'));
+      return;
+    }
+    if (liveCityCheck?.blocked && !cityConfirmed) {
+      message.warning(t('storeImport.cityMismatchConfirm'));
       return;
     }
 
@@ -404,187 +324,175 @@ export default function StoreImportPage() {
       targetCollectionPoint
     )}`;
     modal.confirm({
-      title: t("storeImport.confirmTitle"),
+      title: t('storeImport.confirmTitle'),
       content: (
         <div>
           <p style={{ fontSize: 15 }}>
-            {t("storeImport.confirmContent", {
+            {t('storeImport.confirmContent', {
               name: targetName,
-              count: validStores.length,
+              count: previewData.totalReadyCount,
             })}
           </p>
-          {cityCheck.checked && cityCheck.mismatch > 0 && (
+          {liveCityCheck?.checked && liveCityCheck.mismatch > 0 && (
             <Text type="warning">
-              {t("storeImport.confirmCityWarning", {
-                count: cityCheck.mismatch,
-                city: targetCollectionPoint.city || "",
+              {t('storeImport.confirmCityWarning', {
+                count: liveCityCheck.mismatch,
+                city: targetCollectionPoint.city || '',
               })}
             </Text>
           )}
         </div>
       ),
-      okText: t("storeImport.confirmOk"),
-      cancelText: t("common.cancel"),
-      okButtonProps: { danger: cityCheck.blocked },
+      okText: t('storeImport.confirmOk'),
+      cancelText: t('common.cancel'),
+      okButtonProps: { danger: liveCityCheck?.blocked },
       onOk: () => doImport(targetCollectionPoint.id),
     });
   };
 
-  // 执行导入
+  // 执行落库提交
   const doImport = async (collectionPointId: string) => {
+    if (!previewData) return;
     setImporting(true);
     try {
-      const response = await fetch("/api/stores/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
+      const response = await fetch('/api/stores/import/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          previewToken: previewData.previewToken,
           collectionPointId,
-          forceCityMismatch: cityCheck.blocked && cityConfirmed,
-          stores: validStores.map((s) => ({
-            name: s.name,
-            businessStatus: s.businessStatus,
-            legalPerson: s.legalPerson || null,
-            contactPhone: s.phone || null,
-            businessLicense: s.businessLicense || null,
-            address: s.address,
-            province: s.province || null,
-            city: s.city || null,
-            district: s.district || null,
-            longitude: s.longitude,
-            latitude: s.latitude,
-            estimatedTravelMinutes: s.estimatedTravelMinutes,
-          })),
+          forceCityMismatch: Boolean(liveCityCheck?.blocked && cityConfirmed),
+          autoStartJobs,
         }),
       });
-
       const result = await response.json();
 
       if (response.ok) {
         setImportResult(result);
+        setGeocodeJob(result.jobs?.geocodeJob ?? null);
+        setTranslateJob(result.jobs?.translateJob ?? null);
         setCurrentStep(2);
         message.success(
-          t("storeImport.importSuccess", { count: result.success })
+          t('storeImport.importSuccess', { count: result.success })
         );
-      } else if (result.code === "CITY_MISMATCH") {
+      } else if (result.code === 'CITY_MISMATCH') {
         message.error(
-          t("storeImport.cityMismatchRejected", {
+          t('storeImport.cityMismatchRejected', {
             count: result.mismatchCount,
             total: result.total,
             city: result.collectionPointCity,
           }),
           8
         );
+      } else if (result.code === 'STAGING_EXPIRED') {
+        message.error(t('storeImport.stagingExpired'), 6);
+        handleReset();
       } else {
-        message.error(result.message || t("common.error"));
+        message.error(result.message || t('common.error'));
       }
     } catch {
-      message.error(t("common.error"));
+      message.error(t('common.error'));
     } finally {
       setImporting(false);
     }
   };
 
-  // 重置（保留目标收集点的选择）
   const handleReset = () => {
     setCurrentStep(0);
     setFileList([]);
-    setPreviewData([]);
+    setPreviewData(null);
     setImportResult(null);
+    setGeocodeJob(null);
+    setTranslateJob(null);
     setCityConfirmed(false);
   };
 
-  // 预览表格列
   const columns: ColumnsType<PreviewStore> = [
     {
-      title: t("stores.name"),
-      dataIndex: "name",
-      key: "name",
-      width: 200,
+      title: t('stores.name'),
+      dataIndex: 'name',
+      key: 'name',
+      width: 220,
       ellipsis: true,
     },
     {
-      title: t("storeImport.businessStatus"),
-      dataIndex: "businessStatus",
-      key: "businessStatus",
-      width: 80,
-      render: (v) => {
-        if (!v) return <Text type="secondary">-</Text>;
-        const color =
-          v === "开业"
-            ? "success"
-            : v === "停业" || v === "注销" || v === "吊销"
-            ? "error"
-            : "default";
-        return <Tag color={color}>{v}</Tag>;
-      },
+      title: t('storeImport.businessStatus'),
+      dataIndex: 'businessStatus',
+      key: 'businessStatus',
+      width: 110,
+      render: (v) =>
+        v ? <Tag color="success">{v}</Tag> : <Text type="secondary">-</Text>,
     },
     {
-      title: t("storeImport.category"),
-      dataIndex: "category",
-      key: "category",
-      width: 120,
-      ellipsis: true,
-      render: (v) => v || "-",
-    },
-    {
-      title: t("stores.legalPerson"),
-      dataIndex: "legalPerson",
-      key: "legalPerson",
-      width: 100,
-      render: (v) => v || "-",
-    },
-    {
-      title: t("stores.contactPhone"),
-      dataIndex: "phone",
-      key: "phone",
+      title: t('storeImport.category'),
+      dataIndex: 'category',
+      key: 'category',
       width: 130,
-      render: (v) => v || "-",
-    },
-    {
-      title: t("stores.businessLicense"),
-      dataIndex: "businessLicense",
-      key: "businessLicense",
-      width: 180,
       ellipsis: true,
-      render: (v) => v || "-",
+      render: (v) => v || '-',
     },
     {
-      title: t("stores.address"),
-      dataIndex: "address",
-      key: "address",
-      width: 250,
+      title: t('stores.legalPerson'),
+      dataIndex: 'legalPerson',
+      key: 'legalPerson',
+      width: 100,
+      render: (v) => v || '-',
+    },
+    {
+      title: t('stores.contactPhone'),
+      dataIndex: 'contactPhone',
+      key: 'contactPhone',
+      width: 150,
+      ellipsis: true,
+      render: (v) => v || '-',
+    },
+    {
+      title: t('stores.businessLicense'),
+      dataIndex: 'businessLicense',
+      key: 'businessLicense',
+      width: 185,
+      ellipsis: true,
+      render: (v) => v || '-',
+    },
+    {
+      title: t('stores.address'),
+      dataIndex: 'address',
+      key: 'address',
+      width: 260,
       ellipsis: true,
     },
     {
-      title: t("stores.province"),
-      dataIndex: "province",
-      key: "province",
-      width: 80,
+      title: t('stores.province'),
+      dataIndex: 'province',
+      key: 'province',
+      width: 90,
+      render: (v) => v || '-',
     },
     {
-      title: t("stores.city"),
-      dataIndex: "city",
-      key: "city",
+      title: t('stores.city'),
+      dataIndex: 'city',
+      key: 'city',
       width: 100,
       render: (v, record) => {
         const mismatch =
-          cityCheck.checked && !rowMentionsCity(record, cityCheck.cityCore);
+          liveCityCheck?.checked && !rowMentionsCity(record, liveCityCheck.cityCore);
         if (mismatch) {
-          return <Tag color="warning">{v || "?"}</Tag>;
+          return <Tag color="warning">{v || '?'}</Tag>;
         }
-        return v || "-";
+        return v || '-';
       },
     },
     {
-      title: t("stores.district"),
-      dataIndex: "district",
-      key: "district",
-      width: 80,
+      title: t('stores.district'),
+      dataIndex: 'district',
+      key: 'district',
+      width: 90,
+      render: (v) => v || '-',
     },
     {
-      title: t("storeCleanup.coordinates"),
-      key: "coordinates",
-      width: 180,
+      title: t('storeCleanup.coordinates'),
+      key: 'coordinates',
+      width: 175,
       render: (_, record) =>
         record.longitude && record.latitude ? (
           <Text type="success">
@@ -595,42 +503,26 @@ export default function StoreImportPage() {
         ),
     },
     {
-      title: t("stores.estimatedTravelMinutes"),
-      dataIndex: "estimatedTravelMinutes",
-      key: "estimatedTravelMinutes",
+      title: t('stores.estimatedTravelMinutes'),
+      dataIndex: 'estimatedTravelMinutes',
+      key: 'estimatedTravelMinutes',
       width: 100,
-      render: (v) => (v !== null ? `${v} ${t("storeCleanup.minutes")}` : "-"),
-    },
-    {
-      title: t("common.status"),
-      dataIndex: "isValid",
-      key: "isValid",
-      width: 100,
-      fixed: "right",
-      render: (isValid, record) =>
-        isValid ? (
-          <Tag color="success">{t("storeImport.valid")}</Tag>
-        ) : (
-          <Tag color="error">{record.errorMsg}</Tag>
-        ),
+      render: (v) => (v !== null ? `${v} ${t('storeCleanup.minutes')}` : '-'),
     },
   ];
 
-  const validCount = previewData.filter((s) => s.isValid).length;
-  const invalidCount = previewData.length - validCount;
-
   const steps = [
     {
-      title: t("storeImport.step1"),
-      description: t("storeImport.step1Desc"),
+      title: t('storeImport.step1'),
+      description: t('storeImport.step1Desc'),
     },
     {
-      title: t("storeImport.step2"),
-      description: t("storeImport.step2Desc"),
+      title: t('storeImport.step2'),
+      description: t('storeImport.step2Desc'),
     },
     {
-      title: t("storeImport.step3"),
-      description: t("storeImport.step3Desc"),
+      title: t('storeImport.step3'),
+      description: t('storeImport.step3Desc'),
     },
   ];
 
@@ -638,7 +530,7 @@ export default function StoreImportPage() {
     <div>
       <Title level={4} style={{ marginBottom: 24 }}>
         <ImportOutlined style={{ marginRight: 8 }} />
-        {t("storeImport.title")}
+        {t('storeImport.title')}
       </Title>
 
       <Card variant="borderless" style={{ marginBottom: 24 }}>
@@ -648,121 +540,241 @@ export default function StoreImportPage() {
           style={{ marginBottom: 32 }}
         />
 
-        {/* 步骤1：上传文件 */}
+        {/* 步骤 1：多文件上传 */}
         {currentStep === 0 && (
           <div>
             {targetSelector}
 
             <Alert
-              message={t("storeImport.uploadTip")}
-              description={t("storeImport.uploadTipDesc")}
+              message={t('storeImport.uploadTip')}
+              description={t('storeImport.uploadTipDesc')}
               type="info"
               showIcon
-              style={{ marginBottom: 24 }}
+              style={{ marginBottom: 20 }}
             />
 
+            <div style={{ marginBottom: 20 }}>
+              <Space align="start">
+                <Switch
+                  checked={enableKeywordFilter}
+                  onChange={setEnableKeywordFilter}
+                />
+                <div>
+                  <Text strong>{t('storeImport.enableKeywordFilter')}</Text>
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      {t('storeImport.enableKeywordFilterDesc')}
+                    </Text>
+                  </div>
+                </div>
+              </Space>
+            </div>
+
             <Dragger
-              accept=".csv"
+              accept=".xlsx,.xls,.csv"
+              multiple
+              maxCount={20}
               fileList={fileList}
-              beforeUpload={handleBeforeUpload}
-              onRemove={() => {
-                setFileList([]);
-                setPreviewData([]);
-              }}
-              maxCount={1}
+              beforeUpload={() => false}
+              onChange={({ fileList: next }) => setFileList(next)}
               disabled={!targetCollectionPoint}
             >
               <p className="ant-upload-drag-icon">
-                <FileExcelOutlined style={{ fontSize: 48, color: "#52c41a" }} />
+                <FileExcelOutlined style={{ fontSize: 48, color: '#52c41a' }} />
               </p>
-              <p className="ant-upload-text">{t("storeImport.uploadText")}</p>
-              <p className="ant-upload-hint">{t("storeImport.uploadHint")}</p>
+              <p className="ant-upload-text">{t('storeImport.uploadText')}</p>
+              <p className="ant-upload-hint">{t('storeImport.uploadHint')}</p>
             </Dragger>
+
+            <Space style={{ marginTop: 24 }}>
+              <Button
+                type="primary"
+                icon={<ImportOutlined />}
+                onClick={handlePreview}
+                loading={uploading}
+                disabled={!targetCollectionPoint || fileList.length === 0}
+              >
+                {uploading
+                  ? t('storeImport.uploadingAndCleaning')
+                  : t('storeImport.uploadAndPreview')}
+              </Button>
+            </Space>
           </div>
         )}
 
-        {/* 步骤2：预览数据 */}
-        {currentStep === 1 && (
+        {/* 步骤 2：服务端清洗结果预览 */}
+        {currentStep === 1 && previewData && (
           <div>
-            <Alert
-              message={t("storeImport.previewTip", {
-                total: previewData.length,
-                valid: validCount,
-                invalid: invalidCount,
-              })}
-              type={invalidCount > 0 ? "warning" : "success"}
-              showIcon
-              style={{ marginBottom: 24 }}
-            />
-
             {targetSelector}
 
+            {/* 文件解析摘要 */}
+            <Card
+              size="small"
+              title={t('storeImport.fileSummaryTitle')}
+              style={{ marginBottom: 16 }}
+            >
+              <Space direction="vertical" style={{ width: '100%' }} size={6}>
+                {previewData.fileSummaries.map((f) => (
+                  <div key={f.fileName}>
+                    <Space wrap size="small">
+                      <Text strong>{f.fileName}</Text>
+                      <Tag color="blue">{f.detectedFormat.toUpperCase()}</Tag>
+                      {f.encoding && <Tag>{f.encoding.toUpperCase()}</Tag>}
+                      <Text type="secondary">
+                        {t('storeImport.headerRow')}: #{f.headerRowNumber}
+                      </Text>
+                      <Text type="secondary">
+                        {t('storeImport.rawRows')}: {f.rawRows}
+                      </Text>
+                    </Space>
+                  </div>
+                ))}
+              </Space>
+            </Card>
+
+            {/* 清洗漏斗统计 */}
+            <Card
+              size="small"
+              title={t('storeImport.cleaningFunnel')}
+              style={{ marginBottom: 16 }}
+            >
+              <Row gutter={[12, 12]}>
+                <Col xs={12} sm={6} md={4}>
+                  <Statistic
+                    title={t('storeImport.rawRows')}
+                    value={previewData.summary.totalRawRows}
+                  />
+                </Col>
+                <Col xs={12} sm={6} md={4}>
+                  <Statistic
+                    title={t('storeImport.filteredInactiveStatus')}
+                    value={previewData.summary.filteredInactiveStatus}
+                    valueStyle={{ color: '#cf1322' }}
+                  />
+                </Col>
+                <Col xs={12} sm={6} md={4}>
+                  <Statistic
+                    title={t('storeImport.filteredShortName', {
+                      min: previewData.configUsed.minNameLength,
+                    })}
+                    value={previewData.summary.filteredShortName}
+                  />
+                </Col>
+                <Col xs={12} sm={6} md={4}>
+                  <Statistic
+                    title={t('storeImport.filteredByKeyword')}
+                    value={previewData.summary.filteredByKeyword}
+                  />
+                </Col>
+                <Col xs={12} sm={6} md={4}>
+                  <Statistic
+                    title={t('storeImport.filteredMissingAddress')}
+                    value={previewData.summary.filteredMissingAddress}
+                  />
+                </Col>
+                <Col xs={12} sm={6} md={4}>
+                  <Statistic
+                    title={t('storeImport.dedupInBatch')}
+                    value={previewData.summary.dedupInBatch}
+                    valueStyle={{ color: '#faad14' }}
+                  />
+                </Col>
+                <Col xs={12} sm={6} md={4}>
+                  <Statistic
+                    title={t('storeImport.dedupInDb')}
+                    value={previewData.summary.dedupInDb}
+                    valueStyle={{ color: '#faad14' }}
+                  />
+                </Col>
+                <Col xs={12} sm={6} md={4}>
+                  <Statistic
+                    title={t('storeImport.readyToImport')}
+                    value={previewData.summary.readyCount}
+                    valueStyle={{ color: '#3f8600' }}
+                  />
+                </Col>
+                <Col xs={12} sm={6} md={4}>
+                  <Statistic
+                    title={t('storeImport.withCoordsCount')}
+                    value={previewData.summary.withCoordsCount}
+                  />
+                </Col>
+                <Col xs={12} sm={6} md={4}>
+                  <Statistic
+                    title={t('storeImport.needGeocodeCount')}
+                    value={previewData.summary.needGeocodeCount}
+                    valueStyle={{ color: '#1890ff' }}
+                  />
+                </Col>
+              </Row>
+            </Card>
+
             <Descriptions bordered size="small" style={{ marginBottom: 16 }}>
-              <Descriptions.Item label={t("stores.collectionPoint")}>
+              <Descriptions.Item label={t('stores.collectionPoint')}>
                 {targetCollectionPoint ? (
                   <Text strong>
-                    {targetCollectionPoint.code}{" "}
+                    {targetCollectionPoint.code}{' '}
                     {getTranslatedName(targetCollectionPoint)}
                   </Text>
                 ) : (
-                  "-"
+                  '-'
                 )}
               </Descriptions.Item>
-              <Descriptions.Item label={t("storeImport.collectionPointCity")}>
+              <Descriptions.Item label={t('storeImport.collectionPointCity')}>
                 {targetCollectionPoint?.city || (
-                  <Text type="secondary">{t("storeImport.cityNotSet")}</Text>
+                  <Text type="secondary">{t('storeImport.cityNotSet')}</Text>
                 )}
               </Descriptions.Item>
-              <Descriptions.Item label={t("storeImport.totalRecords")}>
-                {previewData.length}
-              </Descriptions.Item>
-              <Descriptions.Item label={t("storeImport.validRecords")}>
-                <Text type="success">{validCount}</Text>
+              <Descriptions.Item label={t('storeImport.readyToImport')}>
+                <Text type="success">{previewData.totalReadyCount}</Text>
               </Descriptions.Item>
             </Descriptions>
 
-            {targetCollectionPoint && !cityCheck.checked && (
+            {targetCollectionPoint && liveCityCheck && !liveCityCheck.checked && (
               <Alert
                 type="warning"
                 showIcon
                 style={{ marginBottom: 16 }}
-                message={t("storeImport.cityCheckSkipped")}
+                message={t('storeImport.cityCheckSkipped')}
               />
             )}
 
-            {cityCheck.checked && cityCheck.mismatch > 0 && (
+            {liveCityCheck?.checked && liveCityCheck.mismatch > 0 && (
               <Alert
-                type={cityCheck.blocked ? "error" : "warning"}
+                type={liveCityCheck.blocked ? 'error' : 'warning'}
                 showIcon
                 style={{ marginBottom: 16 }}
                 message={
-                  cityCheck.blocked
-                    ? t("storeImport.cityMismatchMost", {
-                        count: cityCheck.mismatch,
-                        total: cityCheck.total,
-                        city: targetCollectionPoint?.city || "",
+                  liveCityCheck.blocked
+                    ? t('storeImport.cityMismatchMost', {
+                        count: liveCityCheck.mismatch,
+                        total: liveCityCheck.total,
+                        city: targetCollectionPoint?.city || '',
                       })
-                    : t("storeImport.cityMismatchSome", {
-                        count: cityCheck.mismatch,
-                        city: targetCollectionPoint?.city || "",
+                    : t('storeImport.cityMismatchSome', {
+                        count: liveCityCheck.mismatch,
+                        city: targetCollectionPoint?.city || '',
                       })
                 }
                 description={
                   <div>
-                    {cityMismatchSamples && (
+                    {(liveCityMismatchSamples ||
+                      previewData.cityMismatchSamples.length > 0) && (
                       <div>
-                        {t("storeImport.cityMismatchSample", {
-                          names: cityMismatchSamples,
+                        {t('storeImport.cityMismatchSample', {
+                          names:
+                            liveCityMismatchSamples ||
+                            previewData.cityMismatchSamples.join('、'),
                         })}
                       </div>
                     )}
-                    {cityCheck.blocked && (
+                    {liveCityCheck.blocked && (
                       <Checkbox
                         style={{ marginTop: 8 }}
                         checked={cityConfirmed}
                         onChange={(e) => setCityConfirmed(e.target.checked)}
                       >
-                        {t("storeImport.cityMismatchConfirm")}
+                        {t('storeImport.cityMismatchConfirm')}
                       </Checkbox>
                     )}
                   </div>
@@ -770,55 +782,93 @@ export default function StoreImportPage() {
               />
             )}
 
+            {previewData.totalReadyCount > previewData.previewRows.length && (
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message={t('storeImport.previewLimitNotice', {
+                  shown: previewData.previewRows.length,
+                  total: previewData.totalReadyCount,
+                })}
+              />
+            )}
+
             <Table
               columns={columns}
-              dataSource={previewData}
-              rowKey="key"
-              scroll={{ x: 1920, y: 400 }}
+              dataSource={previewData.previewRows}
+              rowKey={(r) => `${r.sourceFile}-${r.sourceRow}`}
+              scroll={{ x: 1800, y: 400 }}
               pagination={{
                 pageSize: 50,
-                showTotal: (total) => t("common.total", { count: total }),
+                showTotal: (total) => t('common.total', { count: total }),
               }}
               size="small"
             />
 
+            <div style={{ marginTop: 16 }}>
+              <Checkbox
+                checked={autoStartJobs}
+                onChange={(e) => setAutoStartJobs(e.target.checked)}
+              >
+                <Text strong>{t('storeImport.autoStartJobs')}</Text>
+              </Checkbox>
+              <div style={{ marginLeft: 24 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {t('storeImport.autoStartJobsDesc')}
+                </Text>
+              </div>
+            </div>
+
             <Space style={{ marginTop: 24 }}>
               <Button icon={<ArrowLeftOutlined />} onClick={handleReset}>
-                {t("common.back")}
+                {t('common.back')}
               </Button>
               <Button
                 type="primary"
-                danger={cityCheck.blocked}
+                danger={Boolean(liveCityCheck?.blocked)}
                 icon={<ImportOutlined />}
                 onClick={handleImport}
                 loading={importing}
                 disabled={
-                  validCount === 0 ||
+                  previewData.totalReadyCount === 0 ||
                   !targetCollectionPoint ||
-                  (cityCheck.blocked && !cityConfirmed)
+                  Boolean(liveCityCheck?.blocked && !cityConfirmed)
                 }
               >
-                {t("storeImport.importButton", { count: validCount })}
+                {t('storeImport.importButton', {
+                  count: previewData.totalReadyCount,
+                })}
               </Button>
             </Space>
           </div>
         )}
 
-        {/* 步骤3：导入结果 */}
+        {/* 步骤 3：导入结果与后台任务进度 */}
         {currentStep === 2 && importResult && (
           <div>
             <Result
               status="success"
-              title={t("storeImport.importComplete")}
-              subTitle={t("storeImport.importSummary", {
+              title={t('storeImport.importComplete')}
+              subTitle={t('storeImport.importSummary', {
                 success: importResult.success,
                 skipped: importResult.skipped,
                 failed: importResult.failed,
               })}
               extra={[
                 <Button type="primary" key="again" onClick={handleReset}>
-                  {t("storeImport.importAgain")}
+                  {t('storeImport.importAgain')}
                 </Button>,
+                <Link key="cleanup" href={`/${locale}/dashboard/stores/cleanup`}>
+                  <Button icon={<ClearOutlined />}>
+                    {t('storeImport.goToCleanup')}
+                  </Button>
+                </Link>,
+                <Link key="translate" href={`/${locale}/dashboard/stores/translate`}>
+                  <Button icon={<TranslationOutlined />}>
+                    {t('storeImport.goToTranslate')}
+                  </Button>
+                </Link>,
               ]}
             />
 
@@ -826,9 +876,9 @@ export default function StoreImportPage() {
               <Col span={8}>
                 <Card>
                   <Statistic
-                    title={t("storeImport.successCount")}
+                    title={t('storeImport.successCount')}
                     value={importResult.success}
-                    valueStyle={{ color: "#3f8600" }}
+                    valueStyle={{ color: '#3f8600' }}
                     prefix={<CheckCircleOutlined />}
                   />
                 </Card>
@@ -836,26 +886,50 @@ export default function StoreImportPage() {
               <Col span={8}>
                 <Card>
                   <Statistic
-                    title={t("storeImport.skippedCount")}
+                    title={t('storeImport.skippedCount')}
                     value={importResult.skipped}
-                    valueStyle={{ color: "#faad14" }}
+                    valueStyle={{ color: '#faad14' }}
                   />
                 </Card>
               </Col>
               <Col span={8}>
                 <Card>
                   <Statistic
-                    title={t("storeImport.failedCount")}
+                    title={t('storeImport.failedCount')}
                     value={importResult.failed}
-                    valueStyle={{ color: "#cf1322" }}
+                    valueStyle={{ color: '#cf1322' }}
                   />
                 </Card>
               </Col>
             </Row>
 
+            {(geocodeJob || translateJob) && (
+              <div style={{ marginTop: 24 }}>
+                <Title level={5}>{t('storeImport.backgroundJobsTitle')}</Title>
+                <Row gutter={[16, 16]}>
+                  {geocodeJob && (
+                    <Col xs={24} md={12}>
+                      <BackgroundJobCard
+                        job={geocodeJob}
+                        onUpdated={setGeocodeJob}
+                      />
+                    </Col>
+                  )}
+                  {translateJob && (
+                    <Col xs={24} md={12}>
+                      <BackgroundJobCard
+                        job={translateJob}
+                        onUpdated={setTranslateJob}
+                      />
+                    </Col>
+                  )}
+                </Row>
+              </div>
+            )}
+
             {importResult.errors.length > 0 && (
               <Alert
-                message={t("storeImport.errorDetails")}
+                message={t('storeImport.errorDetails')}
                 description={
                   <ul style={{ margin: 0, paddingLeft: 20 }}>
                     {importResult.errors.slice(0, 10).map((err, idx) => (
@@ -863,8 +937,8 @@ export default function StoreImportPage() {
                     ))}
                     {importResult.errors.length > 10 && (
                       <li>
-                        ...{" "}
-                        {t("storeImport.moreErrors", {
+                        ...{' '}
+                        {t('storeImport.moreErrors', {
                           count: importResult.errors.length - 10,
                         })}
                       </li>
